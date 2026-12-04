@@ -4,7 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>LiveControl</title>
+  <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css" />
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="comms.css" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet" />
@@ -17,6 +19,8 @@
       <div class="connection-spinner"></div>
       <p class="connection-title">Connecting to Ableton</p>
       <p class="connection-sub">Make sure AbletonJS script is active</p>
+      <!-- Comms works without Live — e.g. to tell the crew Live has crashed. -->
+      <button class="view-toggle connection-comms" type="button" data-comms-open>Comms</button>
     </div>
   </div>
 
@@ -91,22 +95,18 @@
         <h1 class="header-title" id="setlist-name" title="Click to rename setlist">Setlist</h1>
       </div>
       <div class="header-right">
-        <a class="view-toggle" id="lyrics-link" href="/lyrics" title="Open synchronized lyrics">Lyrics</a>
-        <button class="view-toggle" id="view-toggle" aria-pressed="false">Performance</button>
-        <select id="jump-mode" class="jump-mode" aria-label="Jump mode">
-          <option value="quantized">Quantized</option>
-          <option value="end-of-section">End of Section</option>
-          <option value="end-of-song">End of Song</option>
-          <option value="dynamic">Dynamic</option>
-          <option value="manual">Manual</option>
-        </select>
-        <label class="stop-after-song"><input id="stop-after-song" type="checkbox"> Stop after song</label>
-        <button class="theme-btn" id="qr-btn" title="Connect a phone or tablet" aria-label="Connect a phone or tablet">
-          <svg viewBox="0 0 24 24"><path d="M3 3h8v8H3V3zm2 2v4h4V5H5zm8-2h8v8h-8V3zm2 2v4h4V5h-4zM3 13h8v8H3v-8zm2 2v4h4v-4H5zm8 0h2v2h-2v-2zm2 2h2v2h-2v-2zm-2 2h2v2h-2v-2zm4-4h2v2h-2v-2zm0 4h2v2h-2v-2z"/></svg>
+        <!-- Shown while Stop After Song is armed (the toggle itself lives in Settings) -->
+        <button class="sas-pill hidden" id="sas-pill" type="button" title="Playback stops at the end of this song. Click to cancel.">
+          <i class="fa-solid fa-circle-stop" aria-hidden="true"></i><span>Stopping after song</span><i class="fa-solid fa-xmark sas-x" aria-hidden="true"></i>
         </button>
-        <button class="theme-btn" id="theme-btn" title="Change theme" aria-label="Change theme">
-          <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20c1.1 0 2-.9 2-2 0-.52-.2-.99-.53-1.34-.32-.34-.52-.8-.52-1.31 0-1.1.9-2 2-2H17a5 5 0 0 0 5-5c0-4.42-4.03-8-10-8zM7.5 12a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3-4A1.5 1.5 0 1 1 10.5 5a1.5 1.5 0 0 1 0 3zm5 0A1.5 1.5 0 1 1 15.5 5a1.5 1.5 0 0 1 0 3zm3 4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></svg>
-        </button>
+        <nav class="menubar" aria-label="Main menu">
+          <button class="mb-item" id="comms-btn" type="button" data-comms-open title="Comms: quick messages to crew and band" aria-label="Comms"><i class="fa-solid fa-comment-dots mb-icon" aria-hidden="true"></i><span class="mb-label">Comms</span></button>
+          <button class="mb-item" id="settings-btn" type="button" title="Settings" aria-label="Settings" aria-haspopup="true" aria-expanded="false"><i class="fa-solid fa-sliders mb-icon" aria-hidden="true"></i><span class="mb-label">Settings</span></button>
+          <a class="mb-item" id="mixer-btn" href="/mixer" title="In-ear monitor mixer (sends to +RETURN returns only)" aria-label="Mixer"><i class="fa-solid fa-headphones mb-icon" aria-hidden="true"></i><span class="mb-label">Mixer</span></a>
+          <a class="mb-item" id="canvas-link" href="/canvas" title="Your own custom views (big buttons, crew displays…)" aria-label="Canvas"><i class="fa-solid fa-table-cells-large mb-icon" aria-hidden="true"></i><span class="mb-label">Canvas</span></a>
+          <a class="mb-item" id="lyrics-link" href="/lyrics" title="Open synchronized lyrics" aria-label="Lyrics"><i class="fa-solid fa-microphone-lines mb-icon" aria-hidden="true"></i><span class="mb-label">Lyrics</span></a>
+          <button class="mb-item" id="view-toggle" type="button" aria-pressed="false" aria-label="Performance view" title="Performance view"><i class="fa-solid fa-display mb-icon vt-icon" aria-hidden="true"></i><span class="mb-label vt-label">Performance</span></button>
+        </nav>
         <div class="conn-status">
           <div class="conn-dot" id="conn-dot"></div>
           <span class="conn-label" id="conn-label">Connecting</span>
@@ -114,20 +114,45 @@
       </div>
     </header>
 
-    <!-- Theme picker popover -->
-    <div id="theme-menu" class="theme-menu hidden">
-      <button class="theme-option" data-theme="midnight">
-        <span class="theme-swatch theme-swatch--midnight"></span> Midnight
+    <!-- Settings menu -->
+    <div id="settings-menu" class="settings-menu hidden" role="dialog" aria-label="Settings">
+      <p class="settings-heading">Playback</p>
+      <label class="settings-row">
+        <span class="settings-row-text">Jump mode<small>When a song or section tap takes effect</small></span>
+        <select id="jump-mode" class="settings-select" aria-label="Jump mode">
+          <option value="quantized">Quantized</option>
+          <option value="end-of-section">End of Section</option>
+          <option value="end-of-song">End of Song</option>
+          <option value="dynamic">Dynamic</option>
+          <option value="manual">Manual</option>
+        </select>
+      </label>
+      <label class="settings-row" title="Stops playback where the current song ends (even at a SONG END marker), then switches itself off">
+        <span class="settings-row-text">Stop after song<small>Stops at the end of this song, then switches off</small></span>
+        <span class="switch"><input id="stop-after-song" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></span>
+      </label>
+      <div class="settings-divider"></div>
+      <button class="settings-item" id="settings-reload" type="button" title="Re-read songs, sections and markers from the Live set">
+        <i class="fa-solid fa-rotate settings-icon" aria-hidden="true"></i> Reload setlist from Live
       </button>
-      <button class="theme-option" data-theme="crimson">
-        <span class="theme-swatch theme-swatch--crimson"></span> Crimson Stage
+      <button class="settings-item" id="qr-btn" type="button" title="Show a QR code to open LiveControl on a phone or tablet">
+        <i class="fa-solid fa-qrcode settings-icon" aria-hidden="true"></i> Connect a device
       </button>
-      <button class="theme-option" data-theme="tape">
-        <span class="theme-swatch theme-swatch--tape"></span> Tape
-      </button>
-      <button class="theme-option" data-theme="mono">
-        <span class="theme-swatch theme-swatch--mono"></span> Mono
-      </button>
+      <div class="settings-divider"></div>
+      <p class="settings-heading">Theme</p>
+      <div class="theme-grid">
+        <button class="theme-option" data-theme="midnight" type="button"><span class="theme-swatch theme-swatch--midnight"></span> Midnight</button>
+        <button class="theme-option" data-theme="crimson" type="button"><span class="theme-swatch theme-swatch--crimson"></span> Crimson Stage</button>
+        <button class="theme-option" data-theme="tape" type="button"><span class="theme-swatch theme-swatch--tape"></span> Tape</button>
+        <button class="theme-option" data-theme="mono" type="button"><span class="theme-swatch theme-swatch--mono"></span> Mono</button>
+      </div>
+      <p class="settings-version" id="settings-version"></p>
+    </div>
+
+    <!-- Note marker banner ("!! … !!") -->
+    <div id="note-banner" class="note-banner hidden" role="status" aria-live="polite">
+      <i class="fa-solid fa-circle-exclamation note-icon" aria-hidden="true"></i>
+      <span class="note-label">Note</span><span class="note-text"></span><span class="note-when"></span>
     </div>
 
     <div class="progress-bar">
@@ -149,6 +174,14 @@
       <h1 id="performance-song">Ready</h1>
       <div id="performance-section" class="performance-section">Waiting for section</div>
       <div id="performance-loop" class="performance-loop hidden"></div>
+      <div id="performance-note" class="performance-note hidden" role="status" aria-live="polite">
+        <span class="note-label">Note</span><span class="note-text"></span><span class="note-when"></span>
+      </div>
+      <!-- Current lyric line (from the +LYRICS track), shown when the song has lyrics -->
+      <div id="performance-lyrics" class="performance-lyrics hidden">
+        <div id="performance-lyric" class="performance-lyric"></div>
+        <div id="performance-lyric-next" class="performance-lyric-next"></div>
+      </div>
       <div class="performance-progress"><div id="performance-progress-fill"></div></div>
       <div class="performance-next-label">UP NEXT</div>
       <div id="performance-next" class="performance-next">Next song</div>
@@ -176,27 +209,25 @@
         <div class="visual-metronome" id="visual-metronome" aria-hidden="true"></div>
       </div>
       <div class="bottom-bar-controls">
-        <button class="tb-btn" id="btn-prev" title="Previous cue">
-          <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
+        <button class="tb-btn" id="btn-prev" title="Previous cue" aria-label="Previous cue">
+          <i class="fa-solid fa-backward-step" aria-hidden="true"></i>
         </button>
-        <button class="tb-btn tb-btn--play" id="btn-play" title="Play/Stop">
-          <svg class="icon-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
-          <svg class="icon-stop hidden" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12"/></svg>
+        <button class="tb-btn tb-btn--play" id="btn-play" title="Play/Stop" aria-label="Play or stop">
+          <i class="fa-solid fa-play icon-play" aria-hidden="true"></i>
+          <i class="fa-solid fa-stop icon-stop hidden" aria-hidden="true"></i>
         </button>
-        <button class="tb-btn" id="btn-next" title="Next cue">
-          <svg viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zm2.5-6 5.5 3.9V8.1z"/><path d="M16 6h2v12h-2z"/></svg>
+        <button class="tb-btn tb-btn--loop" id="btn-loop" title="Loop current section" aria-label="Loop current section">
+          <i class="fa-solid fa-repeat" aria-hidden="true"></i>
         </button>
-        <button class="tb-btn tb-btn--loop" id="btn-loop" title="Loop current section">
-          <svg viewBox="0 0 24 24"><path d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z"/></svg>
-        </button>
-        <button class="tb-btn tb-btn--reload" id="btn-reload" title="Reload setlist">
-          <svg viewBox="0 0 24 24"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+        <button class="tb-btn" id="btn-next" title="Next cue" aria-label="Next cue">
+          <i class="fa-solid fa-forward-step" aria-hidden="true"></i>
         </button>
       </div>
     </div>
 
   </div>
 
+  <script src="comms.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -7,6 +7,7 @@
   <title>Lyrics · LiveControl</title>
   <link rel="stylesheet" href="style.css" />
   <link rel="stylesheet" href="lyrics.css" />
+  <link rel="stylesheet" href="comms.css" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet" />
@@ -35,6 +36,9 @@
         <select class="lyrics-select hidden" id="track-select" aria-label="Lyrics track"></select>
       </div>
       <div class="lyrics-bar-right">
+        <button class="lyrics-btn" type="button" data-comms-open title="Comms: quick messages to crew and band" aria-label="Comms">
+          <svg viewBox="0 0 24 24"><path d="M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zm0 14H5.17L4 17.17V4h16v12z"/></svg>
+        </button>
         <a class="lyrics-btn" href="/" title="Back to LiveControl" aria-label="Close lyrics">
           <svg viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
         </a>
@@ -49,6 +53,7 @@
     <div class="lyrics-message hidden" id="lyrics-message"></div>
   </div>
 
+  <script src="comms.js"></script>
   <script src="lyrics.js"></script>
 </body>
 </html>

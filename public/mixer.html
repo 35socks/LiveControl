@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Mixer · LiveControl</title>
+  <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css" />
+  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="comms.css" />
+  <link rel="stylesheet" href="mixer.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet" />
+</head>
+<body class="mx-body">
+  <div class="mx-page" id="mx-page">
+    <header class="mx-bar">
+      <div class="mx-bar-left">
+        <a class="mb-item" href="/" title="Back to LiveControl" aria-label="Back to LiveControl"><i class="fa-solid fa-arrow-left mb-icon" aria-hidden="true"></i><span class="mb-label">LiveControl</span></a>
+        <h1 class="mx-title">Monitor mix</h1>
+      </div>
+      <div class="mx-bar-right">
+        <button class="mb-item" id="mx-lock" type="button" aria-pressed="false" title="Lock the faders so a stray touch can't change the mix" aria-label="Lock faders">
+          <i class="fa-solid fa-lock-open mb-icon" aria-hidden="true"></i><span class="mb-label">Lock</span>
+        </button>
+        <button class="mb-item" type="button" data-comms-open title="Comms: quick messages to crew and band" aria-label="Comms"><i class="fa-solid fa-comment-dots mb-icon" aria-hidden="true"></i><span class="mb-label">Comms</span></button>
+        <span class="conn-dot" id="mx-conn" title="Connection"></span>
+      </div>
+    </header>
+
+    <div class="mx-head" id="mx-head" hidden>
+      <span class="mx-head-label">Mix</span>
+      <nav class="mx-returns" id="mx-returns" role="tablist" aria-label="In-ear mix"></nav>
+      <p class="mx-note" id="mx-note"></p>
+    </div>
+
+    <main class="mx-console" id="mx-console" aria-label="Sends"></main>
+
+    <div class="mx-message hidden" id="mx-message"></div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script src="comms.js"></script>
+  <script src="mixer.js"></script>
+</body>
+</html>

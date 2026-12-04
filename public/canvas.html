@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Canvas · LiveControl</title>
+  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="canvas.css" />
+  <link rel="stylesheet" href="comms.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet" />
+</head>
+<body class="cv-body">
+  <div class="cv-page" id="cv-page">
+
+    <!-- Top bar -->
+    <header class="cv-bar" id="cv-bar">
+      <div class="cv-bar-group">
+        <a class="cv-btn cv-logo" href="/" title="Back to LiveControl">LC</a>
+        <select class="cv-select" id="cv-select" aria-label="Choose canvas"></select>
+        <span class="cv-conn" id="cv-conn" title="Connection"></span>
+      </div>
+      <div class="cv-bar-group">
+        <span class="cv-save" id="cv-save" aria-live="polite"></span>
+        <button class="cv-btn" id="cv-comms" type="button" data-comms-open title="Comms: quick messages to crew and band">Comms</button>
+        <button class="cv-btn" id="cv-edit" type="button" aria-pressed="false">Edit</button>
+        <div class="cv-menu-wrap">
+          <button class="cv-btn cv-icon" id="cv-menu-btn" type="button" title="Canvas options" aria-label="Canvas options" aria-expanded="false">
+            <svg viewBox="0 0 24 24"><path d="M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg>
+          </button>
+          <div class="cv-menu hidden" id="cv-menu" role="menu">
+            <button type="button" data-action="new" role="menuitem">New canvas…</button>
+            <button type="button" data-action="rename" role="menuitem">Rename…</button>
+            <button type="button" data-action="duplicate" role="menuitem">Duplicate</button>
+            <button type="button" data-action="copy-link" role="menuitem">Copy link to this canvas</button>
+            <button type="button" data-action="delete" role="menuitem" class="cv-danger">Delete…</button>
+          </div>
+        </div>
+        <button class="cv-btn cv-icon" id="cv-full" type="button" title="Full screen (hide toolbar)" aria-label="Full screen">
+          <svg viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Edit toolbar -->
+    <div class="cv-editbar hidden" id="cv-editbar">
+      <button class="cv-btn cv-primary" id="cv-add" type="button">+ Add widget</button>
+      <label class="cv-field">Columns <input id="cv-cols" type="number" min="2" max="48" /></label>
+      <label class="cv-field">Rows <input id="cv-rows" type="number" min="2" max="48" /></label>
+      <label class="cv-field cv-check" title="Buttons and taps do nothing — for display-only screens (e.g. crew)">
+        <input id="cv-locked" type="checkbox" /> Display only
+      </label>
+      <span class="cv-hint">Drag to move · drag the corner to resize · tap a widget for settings</span>
+      <button class="cv-btn" id="cv-done" type="button">Done</button>
+    </div>
+
+    <!-- Stage -->
+    <main class="cv-stage" id="cv-stage">
+      <div class="cv-grid" id="cv-grid"></div>
+    </main>
+
+    <!-- Shown in full screen instead of the toolbar -->
+    <button class="cv-reveal hidden" id="cv-reveal" type="button" title="Show toolbar" aria-label="Show toolbar">
+      <svg viewBox="0 0 24 24"><path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z"/></svg>
+    </button>
+
+    <!-- Empty state / new canvas chooser -->
+    <div class="cv-empty hidden" id="cv-empty">
+      <div class="cv-empty-card">
+        <h1 id="cv-empty-title">Create your first canvas</h1>
+        <p class="cv-empty-sub">A canvas is your own screen layout: big buttons, a full-screen progress bar, large lyrics, a crew display… It is saved on the computer running LiveControl, so every device can open it.</p>
+        <label class="cv-field cv-name-field">Name <input id="cv-new-name" type="text" maxlength="80" placeholder="My canvas" /></label>
+        <div class="cv-templates" id="cv-templates"></div>
+        <button class="cv-btn hidden" id="cv-new-cancel" type="button">Cancel</button>
+      </div>
+    </div>
+
+    <!-- Widget settings -->
+    <aside class="cv-panel hidden" id="cv-panel" aria-label="Widget settings">
+      <div class="cv-panel-head">
+        <span class="cv-panel-title" id="cv-panel-title">Widget</span>
+        <button class="cv-btn cv-icon" id="cv-panel-close" type="button" aria-label="Close settings">
+          <svg viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </div>
+      <div class="cv-panel-body" id="cv-panel-body"></div>
+      <div class="cv-panel-actions">
+        <button class="cv-btn" id="cv-w-dup" type="button">Duplicate</button>
+        <button class="cv-btn" id="cv-w-front" type="button">Bring to front</button>
+        <button class="cv-btn cv-danger" id="cv-w-del" type="button">Delete</button>
+      </div>
+    </aside>
+
+    <!-- Widget palette -->
+    <div class="modal hidden" id="cv-palette">
+      <div class="modal-backdrop" data-close></div>
+      <div class="modal-card cv-palette-card">
+        <p class="modal-title">Add a widget</p>
+        <div class="cv-palette-list" id="cv-palette-list"></div>
+        <div class="modal-actions"><button class="btn-secondary" data-close type="button">Close</button></div>
+      </div>
+    </div>
+
+    <div class="cv-message hidden" id="cv-message"></div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script src="comms.js"></script>
+  <script src="canvas.js"></script>
+</body>
+</html>
