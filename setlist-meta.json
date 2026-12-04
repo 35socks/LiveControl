@@ -1,4 +1,8 @@
 {
   "songs": {},
-  "order": []
+  "order": [],
+  "settings": {
+    "stopAfterSong": false,
+    "jumpMode": "end-of-song"
+  }
 }

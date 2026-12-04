@@ -8,11 +8,33 @@ import { loadMeta, clearCache, setSetting } from "./storage.js";
 import { buildLyricsPayload } from "./lyrics-parser.js";
 
 const BROADCAST_INTERVAL_MS = 100;
+// Send scheduled jumps this much early to cover the UDP hop + the Remote
+// Script's 10 ms socket poll, so they land on the beat instead of after it.
+const JUMP_LEAD_MS = 12;
+// A position change bigger than this between two ticks is a jump, not playback.
+const JUMP_DETECT_BEATS = 2;
+const NOTE_LOOKAHEAD_BARS = 16; // upcoming notes are announced this far ahead
+
+// Beats per step of Live's global launch quantization (bars scale with the
+// time signature). Cue jumps in Live use this same setting.
+function quantumBeats(quantization, sigNum = 4, sigDen = 4) {
+  const bar = (Number(sigNum) || 4) * 4 / (Number(sigDen) || 4);
+  const table = {
+    q_8_bars: 8 * bar, q_4_bars: 4 * bar, q_2_bars: 2 * bar, q_bar: bar,
+    q_half: 2, q_half_triplet: 4 / 3, q_quarter: 1, q_quarter_triplet: 2 / 3,
+    q_eight: 0.5, q_eight_triplet: 1 / 3, q_sixtenth: 0.25, q_sixtenth_triplet: 1 / 6,
+    q_thirtytwoth: 0.125, q_no_q: 0,
+  };
+  return table[String(quantization)] ?? bar;
+}
 
 export class AbletonBridge {
-  constructor(onStateChange, onLyricsChange = () => {}) {
+  constructor(onStateChange, onLyricsChange = () => {}, onMixerChange = () => {}) {
     this.onStateChange = onStateChange;
     this.onLyricsChange = onLyricsChange;
+    this.onMixerChange = onMixerChange;
+    this._mixer = null;            // Promise<{ returns, strips, min, max }> once loaded
+    this._mixerUnsubs = [];
     this.ableton = new Ableton({
       clientPortFile: "ableton-js-client.port",
       serverPortFile: "ableton-js-server.port",
@@ -32,6 +54,8 @@ export class AbletonBridge {
     this._jumpGuideCueId = null;
     this.connected = false;
     this.jumpMode = "quantized";
+    this.stopAfterSong = false;
+    this.launchQuantization = "q_bar";
 
     this.state = {
       connected: false,
@@ -62,8 +86,13 @@ export class AbletonBridge {
     this._loopBeatRange = null;
     this._loopAwaitingReturn = false;
     this._suppressedLoopCueId = null;
-    this._listenersAttached = false;
-    this._parkedBeat = null;
+    this._loopJumpPending = false;
+    this._beatRxAt = Date.now();      // when _currentBeatTime was last received
+    this._scheduledJump = null;       // { atBeat, action } — a jump timed by us
+    this._scheduledJumpTimer = null;
+    this._scheduledStop = null;       // { atBeat, song } — Stop After Song
+    this._scheduledStopTimer = null;
+    this._connectSeq = 0;             // invalidates retries from older connections
     this._stopHandling = false;
     this._liveLoopKey = null;   // last loop range pushed to Live ("off" when disabled)
     this._liveLoopOk = false;   // true once Live's own loop brackets are confirmed
@@ -80,12 +109,16 @@ export class AbletonBridge {
       this._firedStops.clear();
       this._firedSongEnds.clear();
       this._lastSeenTime = 0;
-      await this._onConnect();
+      await this._onConnect(++this._connectSeq);
     });
 
     this.ableton.on("disconnect", () => {
-      console.log("[ableton] Disconnected");
+      console.log("[ableton] Disconnected — waiting for Live to come back");
       this.connected = false;
+      this._connectSeq++;
+      this._clearScheduledJump();
+      this._clearScheduledStop();
+      this._resetMixer();
       this.state.connected = false;
       this.state.isPlaying = false;
       this._broadcastNow();
@@ -95,11 +128,77 @@ export class AbletonBridge {
       console.error("[ableton] Error:", e?.message || e);
     });
 
-    await this.ableton.start();
-    console.log("[ableton] Started and connected");
+    // LiveControl may be launched before Ableton Live. ableton-js then waits
+    // (without a timeout) until Live's AbletonJS script comes online. If the
+    // client itself fails to start, retry instead of giving up for good.
+    for (;;) {
+      try {
+        console.log("[ableton] Waiting for Ableton Live (AbletonJS control surface)…");
+        await this.ableton.start();
+        console.log("[ableton] Started and connected");
+        return;
+      } catch (e) {
+        console.error("[ableton] Could not start Ableton client, retrying in 3s:", e?.message || e);
+        await this.ableton.close().catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    }
   }
 
-  async _onConnect() {
+  // ableton-js wipes every property listener when Live disconnects (Live
+  // quit, a different set opened, a hang), so they must be re-attached on
+  // every connect — otherwise position/transport updates silently stop.
+  async _attachListeners() {
+    const song = this.ableton.song;
+    // Start from a clean slate so a retry after a half-finished attach can't
+    // register a second copy of a callback (Live dedupes on its side, but the
+    // JS side would call both). LiveControl is the only user of this client.
+    this.ableton.eventListeners?.clear?.();
+    this._resetMixer(); // its value listeners were just dropped too
+    await Promise.all([
+      song.addListener("is_playing", (val) => {
+        this.state.isPlaying = val;
+        if (!val) {
+          this._loopAwaitingReturn = false;
+          this._clearScheduledJump();
+          this._clearScheduledStop();
+        }
+        if (!val && this.pendingJump?.mode === "manual") {
+          this._performPendingJump("now").catch((err) => console.error("[ableton] Manual queued jump failed:", err.message));
+        }
+        this._broadcastNow();
+      }),
+      song.addListener("tempo", (val) => {
+        this.state.tempo = val;
+        this.state.setlist = this._serializeSetlist();
+        this.state.currentTime = this._currentBeatTime * this._secondsPerBeat();
+        this._updateActivePosition(this._currentBeatTime);
+        this._broadcastNow();
+      }),
+      song.addListener("signature_numerator", (val) => {
+        this.state.signatureNumerator = val;
+        this._broadcastNow();
+      }),
+      song.addListener("signature_denominator", (val) => {
+        this.state.signatureDenominator = val;
+        this._broadcastNow();
+      }),
+      song.addListener("current_song_time", (val) => {
+        this._currentBeatTime = val;
+        this._beatRxAt = Date.now();
+        this.state.currentBeat = val;
+        this.state.currentTime = val * this._secondsPerBeat();
+        this._updateActivePosition(val);
+        this._checkAutoStop(val);
+        this._throttledBroadcast();
+      }),
+      song.addListener("clip_trigger_quantization", (val) => {
+        this.launchQuantization = String(val);
+      }).catch(() => {}),
+    ]);
+  }
+
+  async _onConnect(seq, attempt = 0) {
     try {
       const [tempo, isPlaying, projectName, currentTime, sigNum, sigDen] = await Promise.all([
         this.ableton.song.get("tempo"),
@@ -109,8 +208,12 @@ export class AbletonBridge {
         this.ableton.song.get("signature_numerator").catch(() => 4),
         this.ableton.song.get("signature_denominator").catch(() => 4),
       ]);
+      this.launchQuantization = String(await this.ableton.song.get("clip_trigger_quantization").catch(() => "q_bar"));
 
-      await this._loadSetlist();
+      // Strict: if Live is still loading the set, requests time out — retry
+      // instead of carrying on with an empty setlist.
+      await this._loadSetlist({ strict: true });
+      if (seq !== this._connectSeq) return; // disconnected meanwhile
 
       this.state.connected    = true;
       this.state.tempo        = tempo;
@@ -122,53 +225,15 @@ export class AbletonBridge {
       this.state.signatureNumerator   = sigNum;
       this.state.signatureDenominator = sigDen;
       this.state.currentTime  = currentTime * this._secondsPerBeat();
+      this._beatRxAt          = Date.now();
       this._lastSeenTime      = currentTime;
       this._updateActivePosition(currentTime);
 
-      // Ableton fires "connect" on every reconnect (e.g. if the Live set is
-      // reopened). Without this guard, addListener would stack a new
-      // listener each time, causing broadcasts/auto-stops to fire multiple
-      // times per tick and leaking memory over a long session.
-      if (!this._listenersAttached) {
-        this._listenersAttached = true;
-
-        this.ableton.song.addListener("is_playing", (val) => {
-          this.state.isPlaying = val;
-          if (val) this._parkedBeat = null;
-          if (!val) this._loopAwaitingReturn = false;
-          if (!val && this.pendingJump?.mode === "manual") {
-            this._performPendingJump(true).catch((err) => console.error("[ableton] Manual queued jump failed:", err.message));
-          }
-          this._broadcastNow();
-        });
-
-        this.ableton.song.addListener("tempo", (val) => {
-          this.state.tempo = val;
-          this.state.setlist = this._serializeSetlist();
-          this.state.currentTime = this._currentBeatTime * this._secondsPerBeat();
-          this._updateActivePosition(this._currentBeatTime);
-          this._broadcastNow();
-        });
-
-        this.ableton.song.addListener("signature_numerator", (val) => {
-          this.state.signatureNumerator = val;
-          this._broadcastNow();
-        });
-
-        this.ableton.song.addListener("signature_denominator", (val) => {
-          this.state.signatureDenominator = val;
-          this._broadcastNow();
-        });
-
-        this.ableton.song.addListener("current_song_time", (val) => {
-          this._currentBeatTime = val;
-          this.state.currentBeat = val;
-          this.state.currentTime = val * this._secondsPerBeat();
-          this._updateActivePosition(val);
-          this._checkAutoStop(val);
-          this._throttledBroadcast();
-        });
+      if (this._listenersSeq !== seq) {
+        await this._attachListeners();
+        this._listenersSeq = seq;
       }
+      if (seq !== this._connectSeq) return;
 
       // Live may have been reopened: forget what we pushed and re-apply.
       this._liveLoopKey = null;
@@ -176,30 +241,48 @@ export class AbletonBridge {
       this._applyLiveLoop(this._loopBeatRange);
 
       this._broadcastNow();
+      console.log("[ableton] Ready");
     } catch (err) {
-      console.error("[ableton] Error on connect:", err.message);
+      // Typically Live is (re)loading a set: its script connects before the
+      // set is ready. Keep trying for as long as this connection lasts.
+      console.error(`[ableton] Live not ready yet (attempt ${attempt + 1}), retrying:`, err.message);
+      if (seq === this._connectSeq && this.connected) {
+        setTimeout(() => {
+          if (seq === this._connectSeq && this.connected) this._onConnect(seq, attempt + 1);
+        }, Math.min(3000, 1000 + attempt * 250));
+      }
     }
   }
 
-  async _loadSetlist() {
+  async _loadSetlist({ strict = false } = {}) {
     try {
       await clearCache();
       const [cueObjects, tracks] = await Promise.all([
         this.ableton.song.get("cue_points"),
-        this.ableton.song.get("tracks").catch(() => []),
+        strict ? this.ableton.song.get("tracks") : this.ableton.song.get("tracks").catch(() => []),
       ]);
       this.rawCuePoints = cueObjects;
       const sectionClips = [];
       this.lyricTracks = [];
       this.guideTracks = [];
+      const trackNames = [];
       for (const track of tracks) {
         const trackName = String(track.raw?.name || "");
         const isSections = /^sections$/i.test(trackName.trim()) || /\+SECTIONS\b/i.test(trackName);
         const isLyrics = /\+LYRICS\b/i.test(trackName);
         const isLoopGuide = /\+LOOPGUIDE\b/i.test(trackName);
         const isJumpGuide = /\+JUMPGUIDE\b/i.test(trackName);
+        // Plain "+GUIDE" (spoken cues / click guide). "+LOOPGUIDE" and
+        // "+JUMPGUIDE" don't contain the literal "+GUIDE", so no overlap.
+        const isGuide = /\+GUIDE\b/i.test(trackName);
         if (isLoopGuide) this.guideTracks.push({ track, mode: "loop", lastMute: null });
         if (isJumpGuide) this.guideTracks.push({ track, mode: "jump", lastMute: null });
+        if (isGuide) this.guideTracks.push({ track, mode: "guide", lastMute: null });
+        // Musical tracks, offered in Comms "More / Less <track>" requests.
+        if (!isSections && !isLyrics && !isLoopGuide && !isJumpGuide && !isGuide) {
+          const clean = trackName.replace(/\+[A-Z]+\b/gi, "").replace(/\[[^\]]*\]/g, "").replace(/\s+/g, " ").trim();
+          if (clean && !trackNames.some((n) => n.toLowerCase() === clean.toLowerCase())) trackNames.push(clean);
+        }
         if (!isSections && !isLyrics) continue;
         const clips = await track.get("arrangement_clips").catch(() => []);
         if (isLyrics) {
@@ -220,20 +303,22 @@ export class AbletonBridge {
           }
         }
       }
+      this.trackNames = trackNames;
       const parsed = parseCuePoints(cueObjects, sectionClips);
       const meta   = await loadMeta();
       this.jumpMode = ["quantized", "end-of-section", "end-of-song", "dynamic", "manual"].includes(meta.settings?.jumpMode)
         ? meta.settings.jumpMode
         : this.jumpMode;
-      this.stopAfterSong = !!meta.settings?.stopAfterSong;
+      // Stop After Song is a one-shot for the current song, so it is never
+      // restored from disk (a forgotten toggle must not stop a later show).
       this.state.jumpMode = this.jumpMode;
-      this.state.stopAfterSong = this.stopAfterSong;
       this.state.setlistName = typeof meta.settings?.setlistName === "string" ? meta.settings.setlistName : "";
       this.setlist = mergeMetadata(parsed, meta);
       this.state.setlist = this._serializeSetlist();
       this._buildLyrics();
       console.log(`[ableton] Loaded ${this.setlist.length} songs`);
     } catch (err) {
+      if (strict) throw err;
       console.error("[ableton] Failed to load setlist:", err.message);
       this.setlist = [];
       this.state.setlist = [];
@@ -274,6 +359,15 @@ export class AbletonBridge {
       excluded:        song.excluded,
       sections:        song.sections.map((s) => ({ id: s.id, name: s.name, time: s.time * scale, loopMode: s.loopMode, skipped: !!s.skipped })),
       stopMarkerCount: song.stopMarkers.length,
+      loopMode:        song.loopMode || null,
+      // gap: the note sits after the song has ended (SONG END / STOP) and
+      // before the next song — shown as its own item between the songs.
+      // end: where its region ends (next marker), for duration and looping.
+      noteMarkers:     song.noteMarkers.map((n) => {
+        const region = this._noteRegion(song, n);
+        return { id: n.id, text: n.text, time: n.time * scale, loopMode: n.loopMode || null,
+          gap: this._isGapNote(song, n), end: Number.isFinite(region.end) ? region.end * scale : null };
+      }),
       songEndTime:     song.songEndTime == null ? null : song.songEndTime * scale,
       displayDuration: song.durationWithoutEnd == null ? null : song.durationWithoutEnd * scale,
       // Present only when a [NEXTMARKER] cue moved the real start point
@@ -294,26 +388,121 @@ export class AbletonBridge {
     );
     const activeSection = activeSong?.sections?.[this.state.activeSectionIndex];
     if (this._jumpGuideCueId && activeSection?.id === this._jumpGuideCueId) this._jumpGuideCueId = null;
-    this._syncCueLoop(activeSong, this.state.activeSectionIndex);
-    this._syncGuideTracks(activeSong, activeSection);
+    this._syncCueLoop(activeSong, this.state.activeSectionIndex, currentTime);
+    this._syncGuideTracks();
+    this._updateNotes(chronological, chronologicalIndex, currentTime);
   }
 
-  _syncGuideTracks(song, section) {
-    const loopGuideActive = !!(this.state.loop?.active && this.state.loop.sectionId &&
-      this.state.loop.songId === song?.id && this.state.loop.sectionId === section?.id);
+  // Note markers ("!! … !!"):
+  //   activeNote   — the latest note reached since the last song/section
+  //                  marker; shown until the next marker.
+  //   upcomingNote — the next note within NOTE_LOOKAHEAD_BARS (this song or
+  //                  the next), so notes the playhead will jump past (e.g.
+  //                  after a SONG END) are still seen in time.
+  _updateNotes(chronological, index, beat) {
+    const song = chronological[index];
+    let active = null, upcoming = null;
+    if (song) {
+      const lastMarker = Math.max(song.time, ...song.sections.map((s) => s.time).filter((t) => t <= beat));
+      for (const note of song.noteMarkers) if (note.time <= beat && note.time >= lastMarker) active = note;
+      const sigNum = Number(this.state.signatureNumerator) || 4;
+      const sigDen = Number(this.state.signatureDenominator) || 4;
+      const window = NOTE_LOOKAHEAD_BARS * sigNum * (4 / sigDen);
+      const ahead = [...song.noteMarkers, ...(chronological[index + 1]?.noteMarkers || [])]
+        .filter((n) => n.time > beat && n.time - beat <= window)
+        .sort((a, b) => a.time - b.time);
+      upcoming = ahead[0] || null;
+    }
+    const scale = this._secondsPerBeat();
+    const pack = (n) => n && { id: n.id, text: n.text, time: n.time * scale };
+    this.state.activeNote = pack(active);
+    this.state.upcomingNote = pack(upcoming);
+  }
+
+  // Guide-track speakers (track activators):
+  //   loop on  → only +LOOPGUIDE is audible; +GUIDE and +JUMPGUIDE are off.
+  //   loop off → +GUIDE on, +LOOPGUIDE off, +JUMPGUIDE only while a
+  //              non-adjacent section jump is pending/in flight.
+  _syncGuideTracks() {
+    const looping = !!this.state.loop?.active;
     for (const guide of this.guideTracks) {
-      const shouldMute = guide.mode === "loop" ? !loopGuideActive : !this._jumpGuideCueId;
+      const shouldMute = guide.mode === "loop" ? !looping
+        : guide.mode === "guide" ? looping
+        : looping || !this._jumpGuideCueId;
       if (guide.lastMute === shouldMute) continue;
       guide.lastMute = shouldMute;
       guide.track.set("mute", shouldMute).catch((err) => console.error("[ableton] Guide-track mute failed:", err.message));
     }
   }
 
-  _syncCueLoop(song, sectionIndex) {
-    const section = song?.sections?.[sectionIndex];
-    if (this._suppressedLoopCueId && this._suppressedLoopCueId !== section?.id) this._suppressedLoopCueId = null;
+  _isGapNote(song, note) {
+    return Number.isFinite(song.endTime) && note.time >= song.endTime && note.time < this._nextSongTime(song);
+  }
+
+  // A note's region: from the note to the next marker of any kind.
+  _noteRegion(song, note) {
+    const end = Math.min(this._nextSongTime(song),
+      ...song.sections.map((s) => s.time).filter((t) => t > note.time),
+      ...song.noteMarkers.map((n) => n.time).filter((t) => t > note.time));
+    return { start: note.time, end };
+  }
+
+  _findNote(noteId) {
+    for (const song of this.setlist) {
+      const note = song.noteMarkers.find((n) => n.id === noteId);
+      if (note) return { song, note };
+    }
+    return null;
+  }
+
+  // Tap a note between songs: go there like a song (cue when stopped,
+  // quantized jump while playing).
+  async jumpToNote(noteId) {
+    const found = this._findNote(noteId);
+    if (!found) throw new Error("Note not found");
+    this.pendingJump = null;
+    this.state.pendingJump = null;
+    await this._moveTo({ beat: found.note.time, cue: found.note.cueObject }, "quantized");
+    this._broadcastNow();
+  }
+
+  // Start of the next song in Ableton chronology (display order may differ).
+  _nextSongTime(song) {
+    let next = Infinity;
+    for (const other of this.setlist) if (other.time > song.time && other.time < next) next = other.time;
+    return next;
+  }
+
+  // The marker whose region the playhead is in: a section, or the song
+  // itself before its first section (or when it has none). A note marker
+  // with +LOOP that has been reached starts its own region, which runs to
+  // the next marker of any kind (notes without +LOOP don't split regions).
+  _cueAt(song, sectionIndex, beat = this._currentBeatTime) {
+    if (!song) return null;
+    const section = song.sections?.[sectionIndex];
+    const regionStart = section ? section.time : song.time;
+    const loopNote = (song.noteMarkers || [])
+      .filter((n) => n.loopMode && n.time >= regionStart && n.time <= beat)
+      .sort((a, b) => a.time - b.time).pop();
+    if (loopNote) {
+      const { end } = this._noteRegion(song, loopNote);
+      return { cue: loopNote, section: section || null, note: loopNote, start: loopNote.time, end };
+    }
+    if (section) {
+      return { cue: section, section, start: section.time, end: song.sections[sectionIndex + 1]?.time ?? song.endTime };
+    }
+    return { cue: song, section: null, start: song.startCue.time, end: song.sections[0]?.time ?? song.endTime };
+  }
+
+  // +LOOP markers: loop the marker's region while the playhead is in it,
+  // until someone switches the loop off (then it plays on; re-armed once the
+  // playhead has left that region).
+  _syncCueLoop(song, sectionIndex, beat) {
+    const here = this._cueAt(song, sectionIndex, beat);
+    const cueId = here?.cue.id ?? null;
+    if (this._suppressedLoopCueId && this._suppressedLoopCueId !== cueId) this._suppressedLoopCueId = null;
     if (this.state.loop?.source === "manual") return;
-    if (!section?.loopMode || section.id === this._suppressedLoopCueId) {
+    if (!here?.cue.loopMode || cueId === this._suppressedLoopCueId) {
       if (this.state.loop?.source === "cue") {
         this.state.loop = null;
         this._loopBeatRange = null;
@@ -321,25 +510,29 @@ export class AbletonBridge {
       }
       return;
     }
-    const end = song.sections[sectionIndex + 1]?.time ?? song.endTime;
-    if (!Number.isFinite(end) || end <= section.time) return;
+    const { start, end, section } = here;
+    if (!Number.isFinite(end) || end <= start) return;
     const scale = this._secondsPerBeat();
-    this._loopBeatRange = { start: section.time, end };
+    this._loopBeatRange = { start, end };
     this._applyLiveLoop(this._loopBeatRange);
     this.state.loop = {
-      active: true, source: "cue", mode: section.loopMode,
-      songId: song.id, sectionId: section.id,
-      startTime: section.time * scale, endTime: end * scale,
+      active: true, source: "cue", mode: here.cue.loopMode,
+      songId: song.id, sectionId: section?.id ?? null, noteId: here.note?.id ?? null, cueId,
+      startTime: start * scale, endTime: end * scale,
     };
   }
 
   _checkAutoStop(currentTime) {
     const previousTime = this._lastSeenTime;
+    // A jump (ours, Live's, a loop wrap, a click in the arrangement) must not
+    // be mistaken for playback passing every marker in between — otherwise a
+    // forward jump across a [STOP] would stop the show.
+    const jumped = currentTime < previousTime - 0.5 || currentTime - previousTime > JUMP_DETECT_BEATS;
     // If the playhead has jumped backwards (rewind, loop, manual seek),
     // "un-fire" any stop markers ahead of the new position so they can
     // trigger again on the next pass instead of being silently skipped
     // for the rest of the session.
-    if (currentTime < this._lastSeenTime - 0.5) {
+    if (currentTime < previousTime - 0.5) {
       for (const key of [...this._firedStops]) {
         if (parseFloat(key) >= currentTime) this._firedStops.delete(key);
       }
@@ -351,6 +544,7 @@ export class AbletonBridge {
 
     // The loop belongs to the LiveControl session, so every connected
     // performance device sees the same target and the host performs the jump.
+    // (Only used when Live refused its own loop brackets.)
     const loop = this.state.loop;
     if (loop?.active && this._loopBeatRange && currentTime < this._loopBeatRange.start + 0.5) {
       this._loopAwaitingReturn = false;
@@ -359,10 +553,8 @@ export class AbletonBridge {
         previousTime < this._loopBeatRange.end && currentTime >= this._loopBeatRange.end) {
       this._loopJumpPending = true;
       this._loopAwaitingReturn = true;
-      const jump = loop.sectionId
-        ? this.jumpToSection(loop.songId, loop.sectionId)
-        : this.jumpToSong(loop.songId);
-      jump.catch((err) => {
+      const overshoot = Math.max(0, currentTime - this._loopBeatRange.end);
+      this._moveTo({ beat: this._loopBeatRange.start + overshoot }, "now").catch((err) => {
         console.error("[ableton] Loop jump failed:", err.message);
         this._loopAwaitingReturn = false;
       }).finally(() => { this._loopJumpPending = false; });
@@ -370,6 +562,32 @@ export class AbletonBridge {
     }
 
     if (!this.state.isPlaying) return;
+
+    // Stop After Song: stop exactly where the current song ends (timed, not
+    // detected late), whatever ends it — STOP, SONG END or the next song.
+    let stopEnd = null;
+    if (this.stopAfterSong) {
+      const info = this._songEndAt(currentTime);
+      if (info && info.end > currentTime) {
+        stopEnd = info.end;
+        this._scheduleStop(info.end, info.song);
+      } else this._clearScheduledStop();
+    }
+
+    // Queued jumps (end of section / end of song / dynamic) are timed to land
+    // exactly on the boundary instead of reacting after it has been crossed.
+    // If Stop After Song stops at that same boundary, the stop wins and the
+    // queued target is cued instead (see _stopAtSongEnd).
+    if (this.pendingJump) {
+      const boundary = this._pendingJumpBoundary(currentTime);
+      const stopsThere = stopEnd != null && Math.abs(boundary - stopEnd) < 0.5;
+      if (Number.isFinite(boundary) && boundary > currentTime && !stopsThere) {
+        this._scheduleJump(boundary, (overshoot) => this._performPendingJump("at", overshoot));
+      } else if (stopsThere && this._scheduledJump) this._clearScheduledJump();
+    }
+    if (this._scheduledJump) this._armScheduledJump();
+
+    if (jumped) return;
     const now = Date.now();
     if (now - this._lastStopCheck < 50) {
       // Skipped tick: keep the old reference time so a marker crossed during
@@ -378,73 +596,154 @@ export class AbletonBridge {
       return;
     }
     this._lastStopCheck = now;
-    if (this.pendingJump && this._pendingJumpBoundaryCrossed(previousTime, currentTime)) {
-      this._performPendingJump(false).catch((err) => console.error("[ableton] Queued jump failed:", err.message));
-      return;
+    // A jump we're about to perform at a marker takes precedence over it.
+    const jumpingAt = (time) => this._scheduledJump && Math.abs(this._scheduledJump.atBeat - time) < 0.5;
+
+    // Stop After Song fallback, in case the timer didn't get to fire first
+    // (e.g. the toggle was switched on a moment before the song ended).
+    if (this.stopAfterSong) {
+      const info = this._songEndAt(previousTime);
+      if (info && previousTime < info.end && currentTime >= info.end) {
+        this._stopAtSongEnd(info.song, "Stop after song").catch((err) => console.error("[ableton] Stop after song failed:", err.message));
+        return;
+      }
     }
+
+    // [STOP] markers halt the transport.
     const stops = this.setlist
       .flatMap((song) => song.stopMarkers.map((stop) => ({ ...stop, song })))
       .sort((a, b) => a.time - b.time);
     for (const stop of stops) {
-        const key = stop.time.toFixed(4);
-        if (!this._firedStops.has(key) && previousTime < stop.time && currentTime >= stop.time) {
-          this._firedStops.add(key);
-          console.log(`[ableton] Stop marker at beat ${stop.time.toFixed(2)}`);
-          this._handleStopMarker(stop.song).catch((err) => console.error("[ableton] Stop-marker handling failed:", err.message));
-          return;
-        }
-    }
-
-    const songsByTime = [...this.setlist].sort((a, b) => a.time - b.time);
-    if (this.stopAfterSong) {
-      for (const song of songsByTime) {
-        const end = song.songEndTime ?? song.endTime;
-        if (Number.isFinite(end) && previousTime < end && currentTime >= end) {
-          this.ableton.song.stopPlaying().catch(() => {});
-          return;
-        }
+      const key = stop.time.toFixed(4);
+      if (!this._firedStops.has(key) && previousTime < stop.time && currentTime >= stop.time && !jumpingAt(stop.time)) {
+        this._firedStops.add(key);
+        console.log(`[ableton] Stop marker at beat ${stop.time.toFixed(2)}`);
+        this._stopAtSongEnd(stop.song, "Stop marker").catch((err) => console.error("[ableton] Stop-marker handling failed:", err.message));
+        return;
       }
     }
-    // SONG END advances to the next song while playback keeps running. A
-    // plain AUTOSTOP marker or Stop After Song preference halts transport.
-    for (let i = 0; i < songsByTime.length; i++) {
-      const song = songsByTime[i];
+
+    // SONG END markers don't pause on their own: playback carries on into the
+    // next song of the setlist (display order, skipping excluded songs).
+    // With Stop After Song on, the stop above handles the song end instead.
+    if (this.stopAfterSong) return;
+    for (const song of this.setlist) {
       for (const marker of song.songEndMarkers) {
         const key = marker.time.toFixed(4);
         if (this._firedSongEnds.has(key) || previousTime >= marker.time || currentTime < marker.time) continue;
         this._firedSongEnds.add(key);
-        if (this.stopAfterSong) {
-          this.ableton.song.stopPlaying().catch(() => {});
-          return;
+        if (jumpingAt(marker.time)) return;
+        const index = this.setlist.indexOf(song);
+        const nextSong = this.setlist.slice(index + 1).find((candidate) => !candidate.excluded);
+        // Note markers between this SONG END and the next song are the
+        // transition into it ("!! TUNE DOWN !! +LOOP"): go there first —
+        // when that next song is also the next one in the arrangement.
+        const gapNote = nextSong && nextSong.time === this._nextSongTime(song)
+          ? song.noteMarkers.filter((n) => n.time > marker.time && n.time < nextSong.time).sort((a, b) => a.time - b.time)[0]
+          : null;
+        if (gapNote) {
+          console.log(`[ableton] SONG END at beat ${marker.time.toFixed(2)} → note "${gapNote.text}"`);
+          this._moveTo({ beat: gapNote.time, cue: gapNote.cueObject }, "quantized")
+            .catch((err) => console.error("[ableton] Song-end jump failed:", err.message));
+        } else if (nextSong) {
+          console.log(`[ableton] SONG END at beat ${marker.time.toFixed(2)} → "${nextSong.name}"`);
+          this._moveTo(this._songTarget(nextSong), "quantized")
+            .catch((err) => console.error("[ableton] Song-end jump failed:", err.message));
         }
-        const nextSong = songsByTime.slice(i + 1).find((candidate) => !candidate.excluded);
-        if (nextSong) this.jumpToSong(nextSong.id).catch((err) => console.error("[ableton] Song-end jump failed:", err.message));
-        else this.ableton.song.stopPlaying().catch(() => {});
         return;
       }
     }
+
   }
 
-  // [STOP] marker reached: halt transport, then park the playhead on the next
-  // song's start so pressing play starts that song instead of rewinding.
-  async _handleStopMarker(song) {
+  // Where the song containing `beat` ends: the earliest of its STOP markers,
+  // its SONG END markers and the next song's start (Ableton chronology).
+  _songEndAt(beat) {
+    const chrono = [...this.setlist].sort((a, b) => a.time - b.time);
+    let index = -1;
+    for (let i = 0; i < chrono.length; i++) if (chrono[i].time <= beat) index = i;
+    if (index < 0) return null;
+    const song = chrono[index];
+    const ends = [
+      ...song.stopMarkers.map((m) => m.time),
+      ...song.songEndMarkers.map((m) => m.time),
+      chrono[index + 1]?.time,
+    ].filter((t) => Number.isFinite(t) && t > song.time);
+    return ends.length ? { song, end: Math.min(...ends) } : null;
+  }
+
+  _scheduleStop(atBeat, song) {
+    if (!this._scheduledStop || Math.abs(this._scheduledStop.atBeat - atBeat) > 1e-6) {
+      this._clearScheduledStop();
+      this._scheduledStop = { atBeat, song };
+    } else {
+      this._scheduledStop.song = song;
+    }
+    // Re-armed on every tick, like scheduled jumps.
+    clearTimeout(this._scheduledStopTimer);
+    const ms = (atBeat - this._estimatedBeat()) * this._secondsPerBeat() * 1000 - JUMP_LEAD_MS;
+    this._scheduledStopTimer = setTimeout(() => {
+      const job = this._scheduledStop;
+      this._scheduledStop = null;
+      this._scheduledStopTimer = null;
+      if (job && this.state.isPlaying && this.stopAfterSong) {
+        this._stopAtSongEnd(job.song, "Stop after song").catch((err) => console.error("[ableton] Stop after song failed:", err.message));
+      }
+    }, Math.max(0, ms));
+  }
+
+  _clearScheduledStop() {
+    clearTimeout(this._scheduledStopTimer);
+    this._scheduledStopTimer = null;
+    this._scheduledStop = null;
+  }
+
+  // A song ended with a stop ([STOP] marker or Stop After Song): halt the
+  // transport, switch the one-shot Stop After Song off, then cue what comes
+  // next — a queued jump if there is one, else the next setlist song — so
+  // pressing Play (here or in Live) starts it instead of rewinding.
+  async _stopAtSongEnd(song, reason) {
     if (this._stopHandling) return;
     this._stopHandling = true;
     try {
-      // Next song in setlist (display) order, skipping excluded songs.
-      const index = this.setlist.indexOf(song);
-      const nextSong = this.setlist.slice(index + 1).find((candidate) => !candidate.excluded);
-
-      // Stop first: a jump while playing would be quantized and keep playing.
+      const pending = this.pendingJump;
+      this._clearScheduledJump();
+      this._clearScheduledStop();
       await this.ableton.song.stopPlaying();
-      if (!nextSong) return;
+      console.log(`[ableton] ${reason} — stopped at the end of "${song.name}"`);
+      if (this.stopAfterSong) await this.setStopAfterSong(false);
 
-      await this.jumpToSong(nextSong.id, true);
-      this._parkedBeat = nextSong.startCue?.time ?? nextSong.time;
-      console.log(`[ableton] Parked at "${nextSong.name}"`);
+      let target = null, label = null;
+      if (pending) {
+        this.pendingJump = null;
+        this.state.pendingJump = null;
+        const resolved = this._resolvePending(pending);
+        if (resolved) ({ target, label } = resolved);
+      }
+      if (!target) {
+        // Next song in setlist (display) order, skipping excluded songs.
+        const index = this.setlist.indexOf(song);
+        const nextSong = this.setlist.slice(index + 1).find((candidate) => !candidate.excluded);
+        if (nextSong) { target = this._songTarget(nextSong); label = nextSong.name; }
+      }
+      if (target) {
+        await this._cueStopped(target.beat);
+        console.log(`[ableton] Cued "${label}"`);
+      } else this._broadcastNow();
     } finally {
       this._stopHandling = false;
     }
+  }
+
+  _resolvePending(pending) {
+    const song = this.setlist.find((item) => item.id === pending.songId);
+    const section = pending.sectionId ? song?.sections.find((item) => item.id === pending.sectionId) : null;
+    if (!song || (pending.sectionId && !section)) return null;
+    return {
+      song, section,
+      target: section ? this._sectionTarget(section) : this._songTarget(song),
+      label: section ? `${song.name} · ${section.name}` : song.name,
+    };
   }
 
   _throttledBroadcast() {
@@ -470,18 +769,24 @@ export class AbletonBridge {
   }
 
   /* ── Transport ───────────────────────────────────────────────────────────── */
+  // Play resumes from wherever the playhead is now — where it was stopped, or
+  // wherever LiveControl cued it while stopped (a song/section tap, a [STOP]
+  // marker parking on the next song). Live's own Play goes back to its start
+  // marker and Continue to the last stop point; both ignore a playhead moved
+  // while stopped. So point the start marker at the playhead, then Play.
   async play() {
-    // After a [STOP] marker the playhead is parked on the next song. Live's
-    // Play button would go back to the arrangement start marker, so continue
-    // from the playhead instead.
-    if (this._parkedBeat != null) {
-      this._parkedBeat = null;
-      await this.ableton.song.continuePlaying();
-    } else {
-      await this.ableton.song.startPlaying();
+    const song = this.ableton.song;
+    const [playing, pos] = await Promise.all([
+      song.get("is_playing").catch(() => this.state.isPlaying),
+      song.get("current_song_time").catch(() => null),
+    ]);
+    if (playing) return;
+    if (Number.isFinite(pos)) {
+      await song.set("start_time", pos).catch((err) => console.error("[ableton] Could not set start marker:", err.message));
     }
+    await song.startPlaying();
   }
-  async stop()            { await this.ableton.song.stopPlaying();  }
+  async stop()            { this._clearScheduledJump(); this._clearScheduledStop(); await this.ableton.song.stopPlaying(); }
   async continuePlaying() { await this.ableton.song.continuePlaying(); }
   async jumpToNextCue()   { await this.ableton.song.jumpToNextCue(); }
   async jumpToPrevCue()   { await this.ableton.song.jumpToPrevCue(); }
@@ -492,50 +797,133 @@ export class AbletonBridge {
     await this.ableton.song.set("tempo", clamped);
   }
 
-  async jumpToSong(songId, immediate = false) {
-    const song = this.setlist.find((s) => s.id === songId);
-    if (!song?.cueObject) throw new Error("Song not found: " + songId);
-    // If a [NEXTMARKER] cue was found inside this song, jump there instead
-    // of the song's own start — skips any lead-in silence before the music
-    // actually begins.
-    const explicitStart = song.startCue?.time > song.time;
-    const firstPlayableSection = song.sections.find((section) => !section.skipped);
-    const skipIntroSections = song.sections.length > 0 && song.sections[0].skipped && firstPlayableSection;
-    const target = explicitStart
-      ? song.startCue.cueObject
-      : skipIntroSections
-        ? firstPlayableSection.cueObject
-        : song.startCue?.cueObject || song.cueObject;
-    const targetTime = skipIntroSections ? firstPlayableSection.time : song.startCue?.time ?? song.time;
-    if (target?.jump && !immediate) await target.jump();
-    else await this.ableton.song.set("current_song_time", targetTime);
+  /* ── Jump targets & movement ─────────────────────────────────────────────── */
+  // Where "jump to this song" lands: a [NEXTMARKER] (skips lead-in silence),
+  // else the first playable section when the song opens with skipped ones,
+  // else the song's own cue. `cue` is null for +SECTIONS clip sections.
+  _songTarget(song) {
+    if (song.startCue && song.startCue.time > song.time) {
+      return { beat: song.startCue.time, cue: song.startCue.cueObject };
+    }
+    const firstPlayable = song.sections.find((section) => !section.skipped);
+    if (song.sections[0]?.skipped && firstPlayable) {
+      return { beat: firstPlayable.time, cue: firstPlayable.cueObject };
+    }
+    return { beat: song.time, cue: song.cueObject };
   }
 
-  async jumpToSection(songId, sectionId, immediate = false) {
-    const song    = this.setlist.find((s) => s.id === songId);
-    if (!song) throw new Error("Song not found: " + songId);
-    const section = song.sections.find((s) => s.id === sectionId);
-    const currentSong = this.setlist[this.state.activeSongIndex];
-    const targetIndex = song.sections.findIndex((item) => item.id === sectionId);
-    const isNextSection = currentSong?.id === songId && targetIndex === this.state.activeSectionIndex + 1;
-    this._jumpGuideCueId = isNextSection ? null : sectionId;
-    this._syncGuideTracks(currentSong, currentSong?.sections?.[this.state.activeSectionIndex]);
-    if (section?.cueObject && !immediate) await section.cueObject.jump();
-    else if (Number.isFinite(section?.time)) await this.ableton.song.set("current_song_time", section.time);
-    else throw new Error("Section not found: " + sectionId);
+  _sectionTarget(section) {
+    return { beat: section.time, cue: section.cueObject || null };
+  }
+
+  /**
+   * Move the playhead to target ({ beat, cue }).
+   *   stopped      → cue it (start marker + playhead) so Play starts there.
+   *   "now"        → jump immediately (+ overshoot beats).
+   *   "at"         → called by the scheduler on a boundary: jump now, keeping
+   *                  the musical offset (overshoot) so it stays in time.
+   *   "quantized"  → Live's global launch quantization. Locator cues use
+   *                  Live's own quantized cue jump; +SECTIONS clip sections
+   *                  have no cue, so LiveControl times the jump to the next
+   *                  quantization boundary itself.
+   */
+  async _moveTo(target, how = "now", overshoot = 0) {
+    this._clearScheduledJump();
+    if (!Number.isFinite(target?.beat)) throw new Error("Invalid jump target");
+    if (!this.state.isPlaying) return this._cueStopped(target.beat);
+    if (how === "quantized") {
+      if (target.cue?.jump) return target.cue.jump();
+      const q = quantumBeats(this.launchQuantization, this.state.signatureNumerator, this.state.signatureDenominator);
+      if (q > 0) {
+        const beat = this._estimatedBeat();
+        const atBeat = (Math.floor(beat / q + 1e-9) + 1) * q;
+        this._scheduleJump(atBeat, (late) => this._moveTo(target, "at", late));
+        return;
+      }
+    }
+    await this.ableton.song.set("current_song_time", target.beat + Math.max(0, overshoot));
+  }
+
+  // While stopped, Live ignores current_song_time for playback; the start
+  // marker (start_time) is what Play uses. Set both so the UI and Live agree.
+  async _cueStopped(beat) {
+    const song = this.ableton.song;
+    await song.set("start_time", beat).catch((err) => console.error("[ableton] Could not set start marker:", err.message));
+    await song.set("current_song_time", beat);
+    this._currentBeatTime = beat;
+    this._lastSeenTime = beat;
+    this._beatRxAt = Date.now();
+    this._updateActivePosition(beat);
+    this._broadcastNow();
   }
 
   // Tap-a-lyric-line: move the playhead straight to a beat position.
   async jumpToBeat(beat) {
     const value = Number(beat);
     if (!Number.isFinite(value) || value < 0) throw new Error("Invalid beat");
-    await this.ableton.song.set("current_song_time", value);
+    await this._moveTo({ beat: value, cue: null }, "now");
+  }
+
+  /* ── Timed jumps (scheduler) ─────────────────────────────────────────────── */
+  // Beat position now, extrapolated from the last listener update.
+  _estimatedBeat() {
+    if (!this.state.isPlaying) return this._currentBeatTime;
+    const elapsed = Math.min(1000, Date.now() - this._beatRxAt) / 1000;
+    return this._currentBeatTime + elapsed / this._secondsPerBeat();
+  }
+
+  _scheduleJump(atBeat, action) {
+    if (this._scheduledJump && Math.abs(this._scheduledJump.atBeat - atBeat) < 1e-6) {
+      this._scheduledJump.action = action;
+      return;
+    }
+    this._clearScheduledJump();
+    this._scheduledJump = { atBeat, action };
+    this._armScheduledJump();
+  }
+
+  // Re-armed on every position update so tempo changes / drift are absorbed.
+  _armScheduledJump() {
+    const job = this._scheduledJump;
+    if (!job) return;
+    clearTimeout(this._scheduledJumpTimer);
+    const ms = (job.atBeat - this._estimatedBeat()) * this._secondsPerBeat() * 1000 - JUMP_LEAD_MS;
+    this._scheduledJumpTimer = setTimeout(() => this._fireScheduledJump(), Math.max(0, ms));
+  }
+
+  _fireScheduledJump() {
+    const job = this._scheduledJump;
+    this._scheduledJump = null;
+    this._scheduledJumpTimer = null;
+    if (!job || !this.state.isPlaying) return;
+    const leadBeats = JUMP_LEAD_MS / 1000 / this._secondsPerBeat();
+    const late = Math.max(0, this._estimatedBeat() + leadBeats - job.atBeat);
+    Promise.resolve()
+      .then(() => job.action(late))
+      .catch((err) => console.error("[ableton] Scheduled jump failed:", err.message));
+  }
+
+  _clearScheduledJump() {
+    clearTimeout(this._scheduledJumpTimer);
+    this._scheduledJumpTimer = null;
+    this._scheduledJump = null;
+  }
+
+  // +JUMPGUIDE plays while heading to a section that isn't simply the next one.
+  _setJumpGuide(song, section) {
+    const currentSong = this.setlist[this.state.activeSongIndex];
+    const isNextSection = currentSong?.id === song.id &&
+      song.sections.indexOf(section) === this.state.activeSectionIndex + 1;
+    this._jumpGuideCueId = isNextSection ? null : section.id;
+    this._syncGuideTracks();
   }
 
   async setStopAfterSong(enabled) {
+    // Session-only one-shot (not persisted): it applies to the song that is
+    // playing and switches itself off once that song has stopped.
     this.stopAfterSong = !!enabled;
     this.state.stopAfterSong = this.stopAfterSong;
-    await setSetting("stopAfterSong", this.stopAfterSong);
+    if (!this.stopAfterSong) this._clearScheduledStop();
     this._broadcastNow();
   }
 
@@ -560,20 +948,33 @@ export class AbletonBridge {
     if (!song || song.excluded) throw new Error("Song not found or excluded");
     const section = sectionId ? song.sections.find((item) => item.id === sectionId) : null;
     if (sectionId && !section) throw new Error("Section not found");
+    const target = section ? this._sectionTarget(section) : this._songTarget(song);
+
+    // Stopped: cue the target straight away in every jump mode, so pressing
+    // Play starts exactly there. Nothing to queue while nothing is playing.
+    if (!this.state.isPlaying) {
+      this.pendingJump = null;
+      this.state.pendingJump = null;
+      this._jumpGuideCueId = null;
+      this._syncGuideTracks();
+      await this._moveTo(target, "now");
+      return null;
+    }
+
     if (this.jumpMode === "quantized") {
-      return type === "section" ? this.jumpToSection(songId, sectionId) : this.jumpToSong(songId);
+      if (this.pendingJump) {
+        this.pendingJump = null;
+        this.state.pendingJump = null;
+        this._broadcastNow();
+      }
+      if (section) this._setJumpGuide(song, section);
+      await this._moveTo(target, "quantized");
+      return null;
     }
-    if (this.jumpMode === "manual" && !this.state.isPlaying) {
-      return type === "section" ? this.jumpToSection(songId, sectionId, true) : this.jumpToSong(songId, true);
-    }
+
+    this._clearScheduledJump();
     this.pendingJump = { type, songId, sectionId, mode: this.jumpMode };
-    if (type === "section") {
-      const currentSong = this.setlist[this.state.activeSongIndex];
-      const targetIndex = song.sections.findIndex((item) => item.id === sectionId);
-      const isNextSection = currentSong?.id === songId && targetIndex === this.state.activeSectionIndex + 1;
-      this._jumpGuideCueId = isNextSection ? null : sectionId;
-      this._syncGuideTracks(currentSong, currentSong?.sections?.[this.state.activeSectionIndex]);
-    }
+    if (section) this._setJumpGuide(song, section);
     this.state.pendingJump = {
       ...this.pendingJump,
       songName: song.name,
@@ -584,51 +985,69 @@ export class AbletonBridge {
   }
 
   async commitPendingJump(quantized = true) {
-    return this._performPendingJump(!quantized);
+    return this._performPendingJump(quantized ? "quantized" : "now");
   }
 
   cancelPendingJump() {
     this.pendingJump = null;
     this.state.pendingJump = null;
+    this._clearScheduledJump();
     this._jumpGuideCueId = null;
-    const song = this.setlist[this.state.activeSongIndex];
-    this._syncGuideTracks(song, song?.sections?.[this.state.activeSectionIndex]);
+    this._syncGuideTracks();
     this._broadcastNow();
   }
 
-  async _performPendingJump(immediate) {
+  async _performPendingJump(how, overshoot = 0) {
     const pending = this.pendingJump;
     if (!pending) return;
-    if (pending.type === "section") {
-      const song = this.setlist.find((item) => item.id === pending.songId);
-      const targetIndex = song?.sections?.findIndex((item) => item.id === pending.sectionId) ?? -1;
-      const currentSong = this.setlist[this.state.activeSongIndex];
-      const isNextSection = currentSong?.id === pending.songId && targetIndex === this.state.activeSectionIndex + 1;
-      this._jumpGuideCueId = isNextSection ? null : pending.sectionId;
-    }
     this.pendingJump = null;
     this.state.pendingJump = null;
+    const resolved = this._resolvePending(pending);
+    if (!resolved) {
+      this._broadcastNow();
+      throw new Error("Queued jump target no longer exists");
+    }
+    if (resolved.section) this._setJumpGuide(resolved.song, resolved.section);
     this._broadcastNow();
-    if (pending.type === "section") return this.jumpToSection(pending.songId, pending.sectionId, immediate);
-    return this.jumpToSong(pending.songId, immediate);
+    return this._moveTo(resolved.target, how, overshoot);
   }
 
-  _pendingJumpBoundaryCrossed(previousTime, currentTime) {
+  // Beat where the queued jump should happen, seen from `beat`.
+  _pendingJumpBoundary(beat) {
     const pending = this.pendingJump;
+    if (!pending) return null;
     const activeSong = [...this.setlist].sort((a, b) => a.time - b.time)
-      .filter((song) => !song.excluded && song.time <= previousTime).at(-1);
-    if (!activeSong) return false;
+      .filter((song) => !song.excluded && song.time <= beat).at(-1);
+    if (!activeSong) return null;
     const mode = pending.mode === "dynamic"
       ? pending.type === "section" ? "end-of-section" : "end-of-song"
       : pending.mode;
-    let boundary;
     if (mode === "end-of-section") {
-      const index = findActiveSection(activeSong, previousTime);
-      boundary = activeSong.sections[index + 1]?.time ?? activeSong.songEndTime ?? activeSong.endTime;
-    } else if (mode === "end-of-song") {
-      boundary = activeSong.songEndTime ?? activeSong.endTime;
+      const index = findActiveSection(activeSong, beat);
+      return activeSong.sections[index + 1]?.time ?? activeSong.songEndTime ?? activeSong.endTime;
     }
-    return Number.isFinite(boundary) && previousTime < boundary && currentTime >= boundary;
+    if (mode === "end-of-song") return activeSong.songEndTime ?? activeSong.endTime;
+    return null; // manual: waits for Stop or a commit
+  }
+
+  // Loop a note's region (e.g. the transition note between two songs).
+  async setNoteLoop(noteId) {
+    const found = this._findNote(noteId);
+    if (!found) throw new Error("Note not found");
+    const { song, note } = found;
+    const { start, end } = this._noteRegion(song, note);
+    if (!Number.isFinite(end) || end <= start) throw new Error("This note has no following marker to mark the loop end");
+    this._loopJumpPending = false;
+    this._loopAwaitingReturn = false;
+    this._loopBeatRange = { start, end };
+    await this._applyLiveLoop(this._loopBeatRange);
+    const scale = this._secondsPerBeat();
+    this._suppressedLoopCueId = null;
+    this.state.loop = { active: true, source: "manual", songId: song.id, sectionId: null, noteId: note.id, startTime: start * scale, endTime: end * scale };
+    this._lastSeenTime = this._currentBeatTime;
+    this._syncGuideTracks();
+    this._broadcastNow();
+    return this.state.loop;
   }
 
   async setLoop(songId, sectionId = null) {
@@ -661,10 +1080,15 @@ export class AbletonBridge {
     this._loopAwaitingReturn = false;
     const currentSong = this.setlist[this.state.activeSongIndex];
     const currentSection = currentSong?.sections[this.state.activeSectionIndex];
-    if (currentSection?.loopMode && this.state.loop?.sectionId === currentSection.id) {
-      this._suppressedLoopCueId = currentSection.id;
+    // Switching off a loop over a +LOOP marker's region (automatic, or a
+    // manual loop of that same region) must not let it re-engage at once.
+    const here = this._cueAt(currentSong, this.state.activeSectionIndex);
+    const loop = this.state.loop;
+    if (here?.cue.loopMode && !here.note && loop?.songId === currentSong.id && (loop.sectionId ?? null) === (here.section?.id ?? null)) {
+      this._suppressedLoopCueId = here.cue.id;
     }
-    if (this.state.loop?.source === "cue") this._suppressedLoopCueId = this.state.loop.sectionId;
+    if (loop?.source === "cue") this._suppressedLoopCueId = loop.cueId ?? loop.sectionId;
+    else if (loop?.noteId) this._suppressedLoopCueId = loop.noteId; // manual loop of a (+LOOP) note
     this.state.loop = null;
     this._loopBeatRange = null;
     this._lastSeenTime = this._currentBeatTime;
@@ -717,7 +1141,158 @@ export class AbletonBridge {
   /* ── Setlist meta ────────────────────────────────────────────────────────── */
   async reloadSetlist() {
     await this._loadSetlist();
+    this._resetMixer(); // tracks/returns may have changed
     this._broadcastNow();
+  }
+
+  /* ── Monitor mixer ──────────────────────────────────────────────────────── */
+  // In-ear monitor mixing ONLY: the sends from each track into return tracks
+  // named with "+RETURN" (e.g. "Drums Return +RETURN"), which feed the in-ear
+  // outputs. Nothing else — track volumes, other returns, master — is exposed
+  // or settable, so the FOH mix can't be touched from here.
+  async getMixer() {
+    if (!this.connected) throw new Error("Ableton Live isn't connected");
+    if (!this._mixer) {
+      const loading = this._loadMixer();
+      this._mixer = loading;
+      loading.catch(() => { if (this._mixer === loading) this._mixer = null; });
+    }
+    return this._mixerSnapshot(await this._mixer);
+  }
+
+  _mixerSnapshot(mixer) {
+    return {
+      returns: mixer.returns,
+      min: mixer.min, max: mixer.max, scale: mixer.scale,
+      tracks: mixer.strips.map((s) => ({
+        key: s.key, name: s.name, color: s.color, isGroup: s.isGroup, inGroup: s.inGroup,
+        isGuide: s.isGuide, members: s.members,
+        sends: Object.fromEntries(Object.entries(s.sends).map(([ri, send]) => [ri, { value: send.value, display: send.display }])),
+      })),
+    };
+  }
+
+  async _loadMixer() {
+    const seq = this._connectSeq;
+    const song = this.ableton.song;
+    const [returns, tracks] = await Promise.all([song.get("return_tracks"), song.get("tracks")]);
+    const monitorReturns = returns
+      .map((track, index) => ({ index, name: String(track.raw?.name || ""), color: track.raw?.color ?? null }))
+      .filter((r) => /\+RETURN\b/i.test(r.name))
+      .map((r) => ({ index: r.index, name: r.name.replace(/\s*\+RETURN\b/gi, "").trim() || r.name, color: r.color }));
+    const strips = [];
+    let min = 0, max = 1, scale = [];
+    if (monitorReturns.length) {
+      // Every audible track (sections/lyrics tracks are silent MIDI).
+      const usable = tracks.filter((t) => {
+        const n = String(t.raw?.name || "");
+        return !/^sections$/i.test(n.trim()) && !/\+SECTIONS\b/i.test(n) && !/\+LYRICS\b/i.test(n);
+      });
+      const loaded = await Promise.all(usable.map(async (track) => {
+        const mixerDevice = await track.get("mixer_device");
+        return { track, sends: await mixerDevice.get("sends") };
+      }));
+      // All guide tracks (+GUIDE / +LOOPGUIDE / +JUMPGUIDE) share one fader,
+      // placed where the first of them sits.
+      let guide = null;
+      for (const { track, sends } of loaded) {
+        const rawName = String(track.raw.name || "");
+        const isGuide = /\+(?:LOOPGUIDE|JUMPGUIDE|GUIDE)\b/i.test(rawName);
+        // Strip only LiveControl's own tags; anything else may be what tells two tracks apart.
+        const name = rawName.replace(/\s*\+(?:LOOPGUIDE|JUMPGUIDE|GUIDE|RETURN)\b/gi, "").trim() || rawName;
+        let strip;
+        if (isGuide && guide) {
+          strip = guide;
+          strip.members.push(name);
+        } else {
+          strip = {
+            key: isGuide ? "guide" : String(track.raw.id),
+            name: isGuide ? "Guide" : name, members: isGuide ? [name] : null, isGuide,
+            color: track.raw.color ?? null, isGroup: !isGuide && !!track.raw.is_foldable, inGroup: !isGuide && !!track.raw.is_grouped,
+            sends: {},
+          };
+          strips.push(strip);
+          if (isGuide) guide = strip;
+        }
+        for (const r of monitorReturns) {
+          const param = sends[r.index];
+          if (!param) continue;
+          const send = strip.sends[r.index] ||= { params: [], value: Number(param.raw?.value ?? 0), display: null, busy: false, dirty: false };
+          send.params.push(param);
+        }
+      }
+      const sample = strips.flatMap((s) => Object.values(s.sends))[0]?.params[0];
+      if (sample) {
+        [min, max] = await Promise.all([sample.get("min").catch(() => 0), sample.get("max").catch(() => 1)]);
+        // Fader scale labels, in Live's own words ("0 dB", "-12 dB" …).
+        scale = (await Promise.all([1, 0.85, 0.7, 0.5, 0.3, 0].map(async (f) => {
+          const value = Number(min) + f * (Number(max) - Number(min));
+          return { value, label: await this._sendDisplay(sample, value) };
+        }))).filter((t) => t.label);
+      }
+      // Live's own readout ("-12.0 dB") and live sync with changes made in Live.
+      await Promise.all(strips.flatMap((strip) => Object.entries(strip.sends).map(async ([ri, send]) => {
+        send.display = await this._sendDisplay(send.params[0], send.value);
+        for (const param of send.params) {
+          const unsub = await param.addListener("value", (value) => this._onSendChanged(strip, Number(ri), Number(value)));
+          this._mixerUnsubs.push(unsub);
+        }
+      })));
+    }
+    if (seq !== this._connectSeq) throw new Error("Live reconnected while loading the mixer");
+    return { returns: monitorReturns, strips, min: Number(min), max: Number(max), scale };
+  }
+
+  async _sendDisplay(param, value) {
+    try { return String(await param.sendCommand("str_for_value", [value])); }
+    catch { return null; }
+  }
+
+  // A send changed (here, on another device, or in Live): refresh Live's
+  // readout and tell every device. Readout requests are coalesced.
+  _onSendChanged(strip, returnIndex, value) {
+    const send = strip.sends[returnIndex];
+    if (!send) return;
+    if (send.value === value && send.display) return; // grouped members echo the same value
+    send.value = value;
+    if (send.busy) { send.dirty = true; return; }
+    send.busy = true;
+    (async () => {
+      do {
+        send.dirty = false;
+        send.display = await this._sendDisplay(send.params[0], send.value);
+      } while (send.dirty);
+      send.busy = false;
+      this.onMixerChange({ type: "send", key: strip.key, returnIndex, value: send.value, display: send.display });
+    })();
+    this.onMixerChange({ type: "send", key: strip.key, returnIndex, value, display: null });
+  }
+
+  async setMonitorSend(trackKey, returnIndex, value) {
+    const mixer = await this._mixer;
+    if (!mixer) throw new Error("Open the mixer first");
+    const ri = Number(returnIndex);
+    if (!mixer.returns.some((r) => r.index === ri)) throw new Error("Only +RETURN (in-ear) returns can be changed");
+    const strip = mixer.strips.find((s) => s.key === String(trackKey));
+    const send = strip?.sends[ri];
+    if (!send) throw new Error("Track or send not found");
+    const v = Number(value);
+    if (!Number.isFinite(v)) throw new Error("Invalid value");
+    const clamped = Math.min(mixer.max, Math.max(mixer.min, v));
+    await Promise.all(send.params.map((param) => param.set("value", clamped)));
+    send.display = null;
+    this._onSendChanged(strip, ri, clamped);
+    return clamped;
+  }
+
+  _resetMixer() {
+    const unsubs = this._mixerUnsubs;
+    this._mixerUnsubs = [];
+    unsubs.forEach((fn) => { try { Promise.resolve(fn?.()).catch(() => {}); } catch {} });
+    if (this._mixer) {
+      this._mixer = null;
+      this.onMixerChange({ type: "reset" });
+    }
   }
 
   updateSongMeta(songId, updates) {

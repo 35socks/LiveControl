@@ -1,5 +1,7 @@
 # LiveControl
 
+**Version 3.0.0** · see [CHANGELOG.md](CHANGELOG.md)
+
 A free, open source app to control Ableton Live from any device on your local network via a browser.
 ## Features
 
@@ -12,6 +14,10 @@ A free, open source app to control Ableton Live from any device on your local ne
 - 🔁 **Section loops** — use the loop button or add `+LOOP` / `+LOOPFULL` to a section cue; LiveControl draws and enables Ableton's own loop brackets
 - 🎤 **Performance mode** — a large, second-device-friendly now-playing view with shared loop feedback
 - 🎤 **Synchronized lyrics** — a separate `/lyrics` page that follows the playhead (see below)
+- 🧩 **Canvas (custom views)** — build your own screens at `/canvas`: big Play/Stop/Loop buttons, full-screen progress, visual metronome, large lyrics, loop indicator, crew displays. Saved on the host computer (see below)
+- 💬 **Comms** — quick crew/band messages (Show stop, My Mix, Monitors…) that pop up on every screen
+- 🎧 **Monitor mixer** — in-ear mixes from any device at `/mixer`: sends to `+RETURN` return tracks only, so FOH is never touched (see below)
+- ❗ **Note markers** — `!! TUNE DOWN !!` cues for the band, in the setlist, as banners and on canvases; notes between songs are their own setlist items and can loop
 - 🎨 **Song colors** — color-code your setlist
 - 📝 **Song notes** — add notes, chords, or instructions per song
 - ↕️ **Reorder** — drag setlist songs with a mouse or touch; order survives reloads, including duplicate titles
@@ -77,11 +83,14 @@ LiveControl reads cue point names from your Ableton arrangement view:
 | `Song Title` | Creates a song entry |
 | `[Song Title]` | Creates a song entry (bracket notation) |
 | `> Verse` | Section within the current song |
-| `> Chorus +LOOP` | Loops from this section cue to the next cue |
+| `> Verse 1 +LOOP` | Loops automatically when playback reaches it (from this cue to the next), until you switch the loop off — then it plays on |
+| `Song Title +LOOP` | Same for a song marker: loops from the song to its first section (or the whole song if it has none) |
 | `> Chorus +LOOPFULL` | Marks a full section loop |
 | `> Chorus` | Another section |
 | `[NEXTMARKER]` | Real starting point of the song — jumping to the song jumps here instead, skipping lead-in silence |
 | `[STOP]` or `--- STOP ---` | End of the song; playback stops at this marker |
+| `!! TUNE DOWN !!` | Note marker: a message for the band/crew. Shown as a banner (and large in the performance view) when playback reaches it, and announced up to 16 bars ahead with a countdown. Canvas has a **Note** widget. The closing `!!` is optional. A note between a song's `SONG END` and the next song is **its own item in the setlist** (tap to go there; the Loop button loops it) and `SONG END` plays into it instead of skipping it. |
+| `!! TUNE DOWN !! +LOOP` | A note that loops automatically (from the note to the next marker) until you switch the loop off — e.g. a transition while the band retunes |
 | `// comment` | Ignored |
 
 **Example arrangement:**
@@ -98,7 +107,9 @@ LiveControl reads cue point names from your Ableton arrangement view:
 
 Ableton reports locator and playhead positions in beats. LiveControl converts them to minutes and seconds using the current tempo.
 
-After editing cue points in Ableton, click the **↺** button in LiveControl to reload.
+`+LOOP` can sit anywhere among a name's flags (`> Bridge +LOOP +SKIP`) and isn't shown in the setlist; a small ↻ icon marks markers that loop automatically. After switching such a loop off, it re-arms the next time playback enters that marker.
+
+After editing cue points in Ableton, open **Settings** in the menu bar → **Reload setlist from Live**.
 
 ---
 
@@ -114,6 +125,39 @@ Open **Lyrics** in the header (or go to `http://[your-ip]:3000/lyrics` on any de
 - Not yet supported: ChordPro chords/transposition, images, `[allsongs]`.
 
 Tests: `npm test`.
+
+---
+
+## Canvas (custom views)
+
+Open **Canvas** in the header (or `http://[your-ip]:3000/canvas`). Pick a template — *Big transport*, *Crew display*, *Lyrics + click*, *Progress wall* or *Blank* — then press **Edit**:
+
+- **+ Add widget**: Play/Stop, Stop, Loop, Prev/Next cue, Prev/Next song, Song title, Section, Up next, Song notes, Setlist, Song/Section progress, Time remaining, Visual metronome (pips / flash / big number), Position, Tempo, Clock, Lyrics, Loop indicator, Status, Text.
+- Drag a widget to move it, drag its corner to resize, tap it for settings (label, colour, text size, widget options). Columns/rows set the grid.
+- **Display only** turns off every button and tap — for crew screens that must never control playback.
+- **Full screen** hides the toolbar (tap the corner button to bring it back). `…/canvas?id=<id>&kiosk=1` opens a canvas straight into that mode; *Copy link to this canvas* in the ⋮ menu gives you the URL.
+
+Canvases are saved on the computer running LiveControl in `canvases.json` (next to `setlist-meta.json`; in the Mac app: `~/Library/Application Support/LiveControl`). They don't depend on any browser's storage, every device sees the same canvases, and edits show up live on every device displaying that canvas.
+
+## Monitor mixer (in-ears)
+
+Open **Mixer** in the menu bar (or `http://[your-ip]:3000/mixer`). It controls **only the sends from your tracks into in-ear return tracks**, so the FOH mix can never be changed from here.
+
+- In Ableton, add `+RETURN` to each in-ear return track's name, e.g. `Drums Return +RETURN` (shown as *Drums Return*). Other returns (reverbs, FOH buses) are ignored. Then **Settings → Reload setlist from Live**.
+- Pick whose mix at the top (remembered per device). Each track gets a fader with Live's own dB readout; all guide tracks (`+GUIDE`, `+LOOPGUIDE`, `+JUMPGUIDE`) share one **Guide** fader.
+- Faders move from where you grab them — a stray tap never jumps a level (Shift = fine adjust; arrow keys work). **Lock** freezes the faders on that device. Changes made in Live or on other devices appear live.
+- Tablet/desktop: console of vertical strips. Phone: one horizontal fader per row.
+
+## Comms (crew & band messages)
+
+Press **Comms** (main header, Canvas toolbar, the speech-bubble on the Lyrics page — or a Comms widget on a canvas). The first time, each device picks a name or role (*Drums*, *FOH*, *Monitors*…); the **To** menu lists everyone online.
+
+- **Quick**: one big **Show stop** (press and hold to send) and sub-menus — *My Mix*, *Monitors*, *Drums*, *Guitar*, *Bass*, *Microphone*, *Signal*, *Security*, *General* — each with the common issues, one tap to send.
+- **My Mix**: More / Less → whose ears (mine, Vocals, Guitar, Bass, Drums, Keys, everyone's) → tap a source: common ones (Click, Vocals, Kick…) or a track pulled from the Live set (guide/cue/section/lyrics tracks are left out). Sends e.g. *“More Click in Drums’ ears”*.
+- **Type**: free text, optionally urgent. **Log**: everything with who answered. **Settings** (per device): pop-ups on/off, see messages sent to anyone (stage manager / crew display), beep for urgent messages (off by default — it plays through that device's audio output).
+- Messages pop up in the top-right corner of every screen they're for, with **Got it**; the sender sees *“FOH: got it”*. Urgent messages (Show stop, Monitors dead, security) are red, pulse, vibrate phones and stay until answered; others fade after 25 s and stay in the log.
+- Canvas widgets: **Comms** (opens the panel), **Quick message** (one chosen message per button — urgent ones ask to confirm), **Comms messages** (latest messages, for crew displays).
+- Comms works even while Live isn't connected (the button is on the *Connecting* screen too). Messages are kept in memory on the host (last 150), so devices that join late catch up.
 
 ---
 
@@ -143,6 +187,28 @@ All endpoints return `{ ok: true, ... }` or `{ ok: false, error: "..." }`.
 | POST | `/api/jump/time` | `{ beat: 32 }` | Move the playhead to a beat position (used by lyrics taps) |
 | POST | `/api/loop` | `{ songId, sectionId }` or `{ active: false }` | Enable or clear the shared loop |
 | POST | `/api/setlist/reorder` | `{ order: [id, ...] }` | Reorder songs |
+
+### Canvases
+| Method | Path | Body | Description |
+|---|---|---|---|
+| GET | `/api/canvases` | — | List canvases |
+| GET | `/api/canvases/:id` | — | One canvas |
+| POST | `/api/canvases` | canvas | Create (server assigns `id`) |
+| PUT | `/api/canvases/:id` | canvas | Replace / save |
+| DELETE | `/api/canvases/:id` | — | Delete |
+
+Changes are broadcast over the WebSocket as `{ type: "canvas", payload: { id, canvas } }` (`canvas: null` when deleted).
+
+### Comms
+| Method | Path | Body | Description |
+|---|---|---|---|
+| GET | `/api/comms` | — | `{ messages, roster }` |
+| GET | `/api/comms/tracks` | — | Track names from the Live set |
+| POST | `/api/comms` | `{ text, from, fromId, to?, category?, urgent? }` | Send (`to` blank = everyone) |
+| POST | `/api/comms/:id/ack` | `{ name, clientId }` | "Got it" |
+| DELETE | `/api/comms` | — | Clear the log |
+
+Live updates go over a separate WebSocket at `/comms` (`comms-init`, `comms-message`, `comms-ack`, `comms-roster`, `comms-clear`; clients announce themselves with `comms-hello`).
 
 ### Song metadata
 | Method | Path | Body | Description |

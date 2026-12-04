@@ -10,7 +10,22 @@
  *   [NEXTMARKER]         → the song's real starting point (skips lead-in
  *                          silence) — jumping to the song jumps here instead
  *   // anything         → comment, ignored
+ *   !! TUNE DOWN !!     → note marker: a message for the band/crew, shown
+ *                         when playback reaches it (belongs to the song it
+ *                         falls in; never a song or section itself)
+ *
+ * Flags anywhere in a song or section name (removed from the shown name):
+ *   +LOOP / +LOOPFULL   → loop this marker's region automatically when
+ *                         playback reaches it, until the loop is switched off
+ *                         (a song marker's region runs to its first section,
+ *                         or to the song's end if it has none)
+ *   +SKIP, +END         → sections only (see below)
  */
+
+// "+LOOP" / "+LOOPFULL" as a word anywhere in the name ("+LOOPGUIDE" etc. don't match).
+const LOOP_FLAG = /(?:^|\s)\+(LOOPFULL|LOOP)\b/i;
+const NAME_FLAGS = /\s*\+(?:LOOPFULL|LOOP|SKIP|END)\b/gi;
+const loopModeOf = (name) => name.match(LOOP_FLAG)?.[1].toUpperCase() ?? null;
 
 import { randomUUID } from "crypto";
 
@@ -19,6 +34,7 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
   let currentSong = null;
   let currentSongHasExplicitStart = false;
   let currentSongEndMarker = null;
+  let pendingNotes = []; // notes placed before the first song
 
   const sortedCues = [...cuePoints].sort((a, b) => a.raw.time - b.raw.time);
 
@@ -29,6 +45,18 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
 
     // Skip comments
     if (name.startsWith("//") || name.startsWith("*") || name.startsWith("[STOP] SETSTOP;")) continue;
+
+    // Note marker: "!! THIS IS A NOTE !!" — flags may follow the closing
+    // "!!" ("!! TUNE DOWN !! +LOOP"); the closing "!!" is optional.
+    if (name.startsWith("!!")) {
+      const body = name.slice(2);
+      const close = body.indexOf("!!");
+      const text = (close >= 0 ? body.slice(0, close) : body).replace(NAME_FLAGS, "").trim();
+      if (!text) continue;
+      const entry = { id: randomUUID(), text, time, cueObject: cue, loopMode: loopModeOf(name) };
+      if (currentSong) currentSong.noteMarkers.push(entry); else pendingNotes.push(entry);
+      continue;
+    }
 
     // AbleSet uses a song-end locator to end the current song without
     // stopping the transport. This is distinct from an AUTOSTOP marker.
@@ -62,15 +90,12 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
     if (name.startsWith(">")) {
       if (currentSong) {
         const rawSectionName = name.slice(1).trim();
-        const loopFlag = rawSectionName.match(/\s+\+(LOOPFULL|LOOP)\s*$/i);
         const startsEnd = /\+END\b/i.test(rawSectionName);
-        const sectionName = rawSectionName
-          .replace(/\s+\+(?:LOOPFULL|LOOP|SKIP|END)\b/gi, "")
-          .trim();
+        const sectionName = rawSectionName.replace(NAME_FLAGS, "").trim();
         currentSong.sections.push({
           id: randomUUID(),
           name: sectionName,
-          loopMode: loopFlag ? loopFlag[1].toUpperCase() : null,
+          loopMode: loopModeOf(rawSectionName),
           skipped: /\+SKIP\b/i.test(rawSectionName),
           startsEnd,
           time,
@@ -89,7 +114,7 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
       currentSong.songEndMarkers.push({ time, cueObject: cue });
       currentSongEndMarker = time;
     }
-    const songName = cleanName(name.replace(/^\.\s*/, ""));
+    const songName = cleanName(name.replace(/^\.\s*/, "").replace(NAME_FLAGS, ""));
     currentSong = {
       id: randomUUID(),
       name: songName,
@@ -100,9 +125,11 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
       // Defaults to the song's own cue; overwritten if a [NEXTMARKER]
       // cue is found before the next song entry.
       startCue: { time, cueObject: cue },
+      loopMode: loopModeOf(name),
       sections: [],
       stopMarkers: [],
       songEndMarkers: [],
+      noteMarkers: setlist.length ? [] : pendingNotes.splice(0),
       // These get merged from storage (notes, color, excluded)
       notes: "",
       color: "",
@@ -124,11 +151,10 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
     if (!song || song.sections.some((section) => Math.abs(section.time - time) < 0.001)) continue;
     const rawName = String(clip.name || "").trim();
     if (!rawName) continue;
-    const loopFlag = rawName.match(/\s+\+(LOOPFULL|LOOP)\s*$/i);
     song.sections.push({
       id: clip.id || randomUUID(),
-      name: rawName.replace(/\s+\+(?:LOOPFULL|LOOP|SKIP|END)\b/gi, "").trim(),
-      loopMode: loopFlag ? loopFlag[1].toUpperCase() : null,
+      name: rawName.replace(NAME_FLAGS, "").trim(),
+      loopMode: loopModeOf(rawName),
       skipped: /\+SKIP\b/i.test(rawName),
       startsEnd: /\+END\b/i.test(rawName),
       time,

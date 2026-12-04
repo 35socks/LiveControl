@@ -8,16 +8,18 @@ import { WebSocketServer } from "ws";
 import path from "path";
 import { fileURLToPath } from "url";
 import { AbletonBridge } from "./ableton.js";
-import { setSongMeta, saveOrder } from "./storage.js";
+import { setSongMeta, saveOrder, listCanvases, getCanvas, saveCanvas, deleteCanvas } from "./storage.js";
 import os from "os";
 import { writeFile } from "fs/promises";
+import { readFileSync } from "fs";
 import { qrSvg, qrTerminal } from "./qr.js";
+import { Comms } from "./comms.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number.parseInt(process.env.PORT || "3000", 10);
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: "1mb" }));
 // Malformed JSON bodies would otherwise throw inside express.json() and
 // crash the request with an unhandled error / raw stack trace.
 app.use((err, req, res, next) => {
@@ -29,23 +31,45 @@ app.use((err, req, res, next) => {
 app.use(express.static(path.join(__dirname, "public")));
 // Synchronized lyrics live on their own page so they can be opened on any device.
 app.get("/lyrics", (req, res) => res.sendFile(path.join(__dirname, "public", "lyrics.html")));
+// User-built views (big buttons, crew displays…). Layouts are stored on the host.
+app.get("/canvas", (req, res) => res.sendFile(path.join(__dirname, "public", "canvas.html")));
+// In-ear monitor mixer (sends to +RETURN returns only).
+app.get("/mixer", (req, res) => res.sendFile(path.join(__dirname, "public", "mixer.html")));
 
 const server = createServer(app);
 const wss    = new WebSocketServer({ server });
 
-function broadcast(data) {
+// Two kinds of socket: the main one (playback state, lyrics, canvases) and
+// "/comms" (messages only), so Comms adds no traffic to the state stream.
+function broadcast(data, { comms = false } = {}) {
   const msg = JSON.stringify(data);
   for (const client of wss.clients) {
-    if (client.readyState === 1) client.send(msg);
+    if (client.readyState === 1 && !!client.isComms === comms) client.send(msg);
   }
 }
+
+const comms = new Comms((type, payload) => broadcast({ type, payload }, { comms: true }));
 
 const bridge = new AbletonBridge(
   (state) => broadcast({ type: "state", payload: state }),
   (lyrics) => broadcast({ type: "lyrics", payload: lyrics }),
+  (event) => broadcast({ type: "mixer", payload: event }),
 );
 
-wss.on("connection", (ws) => {
+wss.on("connection", (ws, req) => {
+  if (new URL(req.url || "/", "http://localhost").pathname === "/comms") {
+    ws.isComms = true;
+    ws.send(JSON.stringify({ type: "comms-init", payload: comms.snapshot() }));
+    ws.on("message", (raw) => {
+      if (raw.length > 2048) return;
+      let msg;
+      try { msg = JSON.parse(raw); } catch { return; }
+      if (msg?.type === "comms-hello") comms.hello(ws, msg.payload);
+    });
+    ws.on("close", () => comms.leave(ws));
+    ws.on("error", (e) => console.error("[ws] Comms error:", e.message));
+    return;
+  }
   console.log("[ws] Client connected");
   ws.send(JSON.stringify({ type: "state", payload: bridge.state }));
   ws.send(JSON.stringify({ type: "lyrics", payload: bridge.lyrics }));
@@ -95,6 +119,17 @@ app.get("/api/connect/qr.svg", (req, res) => {
 /* ── State ───────────────────────────────────────────────────────────────── */
 app.get("/api/state", (req, res) => res.json({ ok: true, payload: bridge.state }));
 
+/* ── Live-dependent routes ───────────────────────────────────────────────── */
+// Commands sent while Live isn't connected would only fail (and ableton-js
+// turns them into an uncaught rejection) — answer clearly instead.
+const LIVE_ROUTES = /^\/api\/(play|stop|continue|next-cue|prev-cue|tempo|jump\/|reload|loop|mixer)/;
+app.use((req, res, next) => {
+  if (req.method === "POST" && LIVE_ROUTES.test(req.path) && !bridge.connected) {
+    return fail(res, "Ableton Live isn't connected", 503);
+  }
+  next();
+});
+
 /* ── Transport ───────────────────────────────────────────────────────────── */
 app.post("/api/play",     (req, res) => wrap(res, async () => { await bridge.play();            ok(res); }));
 app.post("/api/stop",     (req, res) => wrap(res, async () => { await bridge.stop();            ok(res); }));
@@ -120,6 +155,10 @@ app.post("/api/jump/section/:songId/:sectionId", (req, res) =>
     await bridge.requestJump("section", req.params.songId, req.params.sectionId);
     ok(res);
   })
+);
+
+app.post("/api/jump/note/:noteId", (req, res) =>
+  wrap(res, async () => { await bridge.jumpToNote(req.params.noteId); ok(res); })
 );
 
 app.post("/api/jump/time", (req, res) => wrap(res, async () => {
@@ -163,7 +202,9 @@ app.post("/api/loop", (req, res) => wrap(res, async () => {
     await bridge.clearLoop();
     return ok(res);
   }
-  const loop = await bridge.setLoop(req.body.songId, req.body.sectionId || null);
+  const loop = req.body.noteId
+    ? await bridge.setNoteLoop(req.body.noteId)
+    : await bridge.setLoop(req.body.songId, req.body.sectionId || null);
   ok(res, { loop });
 }));
 
@@ -211,6 +252,82 @@ app.post("/api/setlist/reorder", (req, res) =>
   })
 );
 
+/* ── Canvases (stored on the host in canvases.json) ──────────────────────── */
+// Every device is told when a canvas changes, so crew screens showing a
+// canvas update live while someone edits it elsewhere.
+function canvasChanged(id, canvas) {
+  broadcast({ type: "canvas", payload: { id, canvas } });
+}
+
+app.get("/api/canvases", (req, res) => wrap(res, async () => {
+  ok(res, { canvases: await listCanvases() });
+}));
+
+app.get("/api/canvases/:id", (req, res) => wrap(res, async () => {
+  const canvas = await getCanvas(req.params.id);
+  if (!canvas) return fail(res, "Canvas not found", 404);
+  ok(res, { canvas });
+}));
+
+app.post("/api/canvases", (req, res) => wrap(res, async () => {
+  let canvas;
+  try { canvas = await saveCanvas(req.body); }
+  catch (e) { return fail(res, e.message); }
+  canvasChanged(canvas.id, canvas);
+  ok(res, { canvas });
+}));
+
+app.put("/api/canvases/:id", (req, res) => wrap(res, async () => {
+  let canvas;
+  try { canvas = await saveCanvas(req.body, req.params.id); }
+  catch (e) { return fail(res, e.message); }
+  canvasChanged(canvas.id, canvas);
+  ok(res, { canvas });
+}));
+
+app.delete("/api/canvases/:id", (req, res) => wrap(res, async () => {
+  if (!(await deleteCanvas(req.params.id))) return fail(res, "Canvas not found", 404);
+  canvasChanged(req.params.id, null);
+  ok(res);
+}));
+
+// App version (from package.json), shown in Settings.
+const VERSION = (() => { try { return JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "package.json"), "utf8")).version; } catch { return null; } })();
+app.get("/api/version", (req, res) => ok(res, { version: VERSION }));
+
+/* ── Monitor mixer ───────────────────────────────────────────────────────── */
+app.get("/api/mixer", (req, res) => wrap(res, async () => {
+  if (!bridge.connected) return fail(res, "Ableton Live isn't connected", 503);
+  ok(res, { mixer: await bridge.getMixer() });
+}));
+
+app.post("/api/mixer/send", (req, res) => wrap(res, async () => {
+  const { track, returnIndex, value } = req.body || {};
+  let applied;
+  try { applied = await bridge.setMonitorSend(track, returnIndex, value); }
+  catch (e) { return fail(res, e.message); }
+  ok(res, { value: applied });
+}));
+
+/* ── Comms (crew / artist messages) ──────────────────────────────────────── */
+app.get("/api/comms", (req, res) => ok(res, comms.snapshot()));
+
+// Track names from the Live set, for "More / Less <track>" requests.
+app.get("/api/comms/tracks", (req, res) => ok(res, { tracks: bridge.trackNames || [] }));
+
+app.post("/api/comms", (req, res) => {
+  try { ok(res, { message: comms.post(req.body) }); }
+  catch (e) { fail(res, e.message); }
+});
+
+app.post("/api/comms/:id/ack", (req, res) => {
+  const message = comms.ack(req.params.id, req.body);
+  if (!message) return fail(res, "Message not found", 404);
+  ok(res, { message });
+});
+
+app.delete("/api/comms", (req, res) => { comms.clear(); ok(res); });
+
 /* ── 404 + error handling ────────────────────────────────────────────────── */
 app.use("/api", (req, res) => fail(res, "Not found", 404));
 
@@ -257,6 +374,12 @@ function shutdown(signal) {
   // Force-exit if something keeps the event loop alive
   setTimeout(() => process.exit(0), 2000).unref();
 }
+
+// A show-control server must not die from one stray failed promise (e.g.
+// ableton-js rejects internally when Live drops mid-command). Log and go on.
+process.on("unhandledRejection", (reason) => {
+  console.error("[server] Unhandled rejection (ignored):", reason?.message || reason);
+});
 
 process.on("SIGINT",  () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
