@@ -1,5 +1,9 @@
 {
-  "songs": {},
+  "songs": {
+    "press[1]": {
+      "excluded": false
+    }
+  },
   "order": [],
   "settings": {
     "stopAfterSong": false,

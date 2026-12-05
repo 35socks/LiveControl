@@ -252,6 +252,14 @@ app.post("/api/setlist/reorder", (req, res) =>
   })
 );
 
+app.post("/api/setlist/reset-order", (req, res) =>
+  wrap(res, async () => {
+    bridge.resetOrder();
+    await saveOrder([]);
+    ok(res);
+  })
+);
+
 /* ── Canvases (stored on the host in canvases.json) ──────────────────────── */
 // Every device is told when a canvas changes, so crew screens showing a
 // canvas update live while someone edits it elsewhere.
@@ -305,6 +313,15 @@ app.post("/api/mixer/send", (req, res) => wrap(res, async () => {
   const { track, returnIndex, value } = req.body || {};
   let applied;
   try { applied = await bridge.setMonitorSend(track, returnIndex, value); }
+  catch (e) { return fail(res, e.message); }
+  ok(res, { value: applied });
+}));
+
+// Performer controls: parameters of devices named with "+CONTROL" only.
+app.post("/api/mixer/param", (req, res) => wrap(res, async () => {
+  const { key, value } = req.body || {};
+  let applied;
+  try { applied = await bridge.setControlParam(key, value); }
   catch (e) { return fail(res, e.message); }
   ok(res, { value: applied });
 }));

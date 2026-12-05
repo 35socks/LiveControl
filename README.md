@@ -1,6 +1,6 @@
 # LiveControl
 
-**Version 3.0.0** · see [CHANGELOG.md](CHANGELOG.md)
+**Version 3.4.0** · see [CHANGELOG.md](CHANGELOG.md)
 
 A free, open source app to control Ableton Live from any device on your local network via a browser.
 ## Features
@@ -20,7 +20,7 @@ A free, open source app to control Ableton Live from any device on your local ne
 - ❗ **Note markers** — `!! TUNE DOWN !!` cues for the band, in the setlist, as banners and on canvases; notes between songs are their own setlist items and can loop
 - 🎨 **Song colors** — color-code your setlist
 - 📝 **Song notes** — add notes, chords, or instructions per song
-- ↕️ **Reorder** — drag setlist songs with a mouse or touch; order survives reloads, including duplicate titles
+- ↕️ **Reorder** — drag setlist songs (the list scrolls while you drag), or use Move up/down and **Play next**; order survives reloads, including duplicate titles. Playback follows the set order even when songs sit back-to-back in a different order in Live, and stops after the last song of the set. Skipped songs wait in **Not in this set** to be added back. Settings → *Reset order to Live's arrangement* undoes it all
 - 🔇 **Track mute/solo** — control any track from the Tracks tab
 - ⌨️ **Keyboard shortcuts** — Space (play/stop), ←→ (prev/next cue)
 - 📷 **QR device syncing** — scan a QR code (QR button in the header, or the Mac app's menu bar) to open LiveControl on a phone or tablet
@@ -91,6 +91,15 @@ LiveControl reads cue point names from your Ableton arrangement view:
 | `[STOP]` or `--- STOP ---` | End of the song; playback stops at this marker |
 | `!! TUNE DOWN !!` | Note marker: a message for the band/crew. Shown as a banner (and large in the performance view) when playback reaches it, and announced up to 16 bars ahead with a countdown. Canvas has a **Note** widget. The closing `!!` is optional. A note between a song's `SONG END` and the next song is **its own item in the setlist** (tap to go there; the Loop button loops it) and `SONG END` plays into it instead of skipping it. |
 | `!! TUNE DOWN !! +LOOP` | A note that loops automatically (from the note to the next marker) until you switch the loop off — e.g. a transition while the band retunes |
+| `>> Chorus` | Quick section (marked with ⚡) |
+| `> Vamp +LOOP:4` | Loops automatically, plays **4 times in total**, then plays on (badge shows `LOOP 2/4`). Works on songs and notes too |
+| `> Break +PAUSE` | Playback pauses when it reaches this marker (songs or sections) and stays cued there, so Play resumes from it. Jumping onto it doesn't pause |
+| `Song {Capo 2, Key: G}` | Description, shown under the song / next to a section, and in the performance view |
+| `Song #rock #encore` | Tags, shown as chips |
+| `Song [blue]` / `> Verse [red]` | Colour (any of AbleSet's 18: gray red orange amber yellow lime green emerald teal cyan sky blue indigo violet purple fuchsia pink rose). A colour picked in LiveControl wins |
+| `Song [3:20]` | Length shown in the setlist and used for set totals (progress bars still follow the real playhead) |
+| `Interlude [nosong]` | Not numbered as a song (still counts toward set length; add `[0:00]` to exclude it) |
+| `Song [.bold]` | Adds a CSS class to the song's row |
 | `// comment` | Ignored |
 
 **Example arrangement:**
@@ -134,6 +143,8 @@ Open **Canvas** in the header (or `http://[your-ip]:3000/canvas`). Pick a templa
 
 - **+ Add widget**: Play/Stop, Stop, Loop, Prev/Next cue, Prev/Next song, Song title, Section, Up next, Song notes, Setlist, Song/Section progress, Time remaining, Visual metronome (pips / flash / big number), Position, Tempo, Clock, Lyrics, Loop indicator, Status, Text.
 - Drag a widget to move it, drag its corner to resize, tap it for settings (label, colour, text size, widget options). Columns/rows set the grid.
+- **Mixer** widget: an in-ear console on your canvas. In its settings, pick the mix (return) and tick which tracks and `+CONTROL` parameters it shows (none ticked = every track). *Faders* switches between vertical, horizontal or automatic. Choices are saved by name, so they survive restarting Live.
+- **Plugin controls** widget: a `+CONTROL` device as a card, or tick 1–3 of its controls to show them big.
 - **Display only** turns off every button and tap — for crew screens that must never control playback.
 - **Full screen** hides the toolbar (tap the corner button to bring it back). `…/canvas?id=<id>&kiosk=1` opens a canvas straight into that mode; *Copy link to this canvas* in the ⋮ menu gives you the URL.
 
@@ -147,6 +158,9 @@ Open **Mixer** in the menu bar (or `http://[your-ip]:3000/mixer`). It controls *
 - Pick whose mix at the top (remembered per device). Each track gets a fader with Live's own dB readout; all guide tracks (`+GUIDE`, `+LOOPGUIDE`, `+JUMPGUIDE`) share one **Guide** fader.
 - Faders move from where you grab them — a stray tap never jumps a level (Shift = fine adjust; arrow keys work). **Lock** freezes the faders on that device. Changes made in Live or on other devices appear live.
 - Tablet/desktop: console of vertical strips. Phone: one horizontal fader per row.
+- **Big scroller**: when strips don't fit, a chunky drag handle appears along the bottom (on the right on phones). Drag it, or tap the track to jump there.
+- **Channel view**: tap a track's name (tracks with plugin controls show **FX**) to open just that track: a big send fader plus its plugin controls. Links: `/mixer?track=CLICKS` opens it directly, `/mixer?mix=A-IEM`, `/mixer?tab=plugins`.
+- **Performer controls**: in Live, rename a device to include `+CONTROL` (select it, ⌘R), e.g. a Utility on the click named `Click +CONTROL[Gain, Mute]`. A **Plugins** tab then shows it as a card grouped under its track: knobs for continuous parameters (drag, Shift = fine, arrows, wheel), LED switches for two-state ones, segmented buttons or a menu for choices, and a power button for Device On. `[Gain, Mute]` limits it to those parameters (leave it out for all). Only top-level devices on tracks and return tracks, and nothing without `+CONTROL` can be changed.
 
 ## Comms (crew & band messages)
 

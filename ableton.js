@@ -81,6 +81,7 @@ export class AbletonBridge {
     this._lastStopCheck = 0;
     this._firedStops = new Set();
     this._firedSongEnds = new Set();
+    this._firedPauses = new Set();
     this._lastSeenTime = 0;
     this._currentBeatTime = 0;
     this._loopBeatRange = null;
@@ -108,6 +109,7 @@ export class AbletonBridge {
       this.connected = true;
       this._firedStops.clear();
       this._firedSongEnds.clear();
+      this._firedPauses.clear();
       this._lastSeenTime = 0;
       await this._onConnect(++this._connectSeq);
     });
@@ -355,21 +357,35 @@ export class AbletonBridge {
       time:            song.time * scale,
       duration:        song.duration == null ? null : song.duration * scale,
       notes:           song.notes,
-      color:           song.color,
+      // A colour picked in LiveControl wins over a [color] in the locator.
+      color:           song.color || song.locatorColor || "",
       excluded:        song.excluded,
-      sections:        song.sections.map((s) => ({ id: s.id, name: s.name, time: s.time * scale, loopMode: s.loopMode, skipped: !!s.skipped })),
+      description:     song.description || "",
+      tags:            song.tags || [],
+      nosong:          !!song.nosong,
+      classes:         song.classes || [],
+      pause:           !!song.pause,
+      sections:        song.sections.map((s) => ({
+        id: s.id, name: s.name, time: s.time * scale, loopMode: s.loopMode, skipped: !!s.skipped,
+        loopCount: s.loopCount || null, pause: !!s.pause, quick: !!s.quick,
+        description: s.description || "", color: s.color || "",
+      })),
       stopMarkerCount: song.stopMarkers.length,
       loopMode:        song.loopMode || null,
+      loopCount:       song.loopCount || null,
       // gap: the note sits after the song has ended (SONG END / STOP) and
       // before the next song — shown as its own item between the songs.
       // end: where its region ends (next marker), for duration and looping.
       noteMarkers:     song.noteMarkers.map((n) => {
         const region = this._noteRegion(song, n);
-        return { id: n.id, text: n.text, time: n.time * scale, loopMode: n.loopMode || null,
+        return { id: n.id, text: n.text, time: n.time * scale, loopMode: n.loopMode || null, loopCount: n.loopCount || null,
           gap: this._isGapNote(song, n), end: Number.isFinite(region.end) ? region.end * scale : null };
       }),
       songEndTime:     song.songEndTime == null ? null : song.songEndTime * scale,
       displayDuration: song.durationWithoutEnd == null ? null : song.durationWithoutEnd * scale,
+      // "[3:20]" in the song locator: the length shown and used for set
+      // totals (seconds, tempo-independent). Progress still uses real time.
+      durationOverride: song.durationOverrideSec ?? null,
       // Present only when a [NEXTMARKER] cue moved the real start point
       // later than the song's own cue (i.e. skips lead-in silence).
       introSkip:       song.startCue.time > song.time ? song.startCue.time * scale : null,
@@ -502,7 +518,8 @@ export class AbletonBridge {
     const cueId = here?.cue.id ?? null;
     if (this._suppressedLoopCueId && this._suppressedLoopCueId !== cueId) this._suppressedLoopCueId = null;
     if (this.state.loop?.source === "manual") return;
-    if (!here?.cue.loopMode || cueId === this._suppressedLoopCueId) {
+    // "+LOOP:1" means "play once" — nothing to loop.
+    if (!here?.cue.loopMode || here.cue.loopCount === 1 || cueId === this._suppressedLoopCueId) {
       if (this.state.loop?.source === "cue") {
         this.state.loop = null;
         this._loopBeatRange = null;
@@ -515,11 +532,33 @@ export class AbletonBridge {
     const scale = this._secondsPerBeat();
     this._loopBeatRange = { start, end };
     this._applyLiveLoop(this._loopBeatRange);
+    const prev = this.state.loop;
     this.state.loop = {
       active: true, source: "cue", mode: here.cue.loopMode,
       songId: song.id, sectionId: section?.id ?? null, noteId: here.note?.id ?? null, cueId,
       startTime: start * scale, endTime: end * scale,
+      // +LOOP:N — total plays and the pass now playing (1-based).
+      count: here.cue.loopCount || null,
+      pass: prev?.source === "cue" && prev.cueId === cueId ? prev.pass ?? 1 : 1,
     };
+  }
+
+  // Called on every position update. A playhead that moved from the end of
+  // the loop back to its start has wrapped (Live's brackets or our own
+  // fallback jump). For "+LOOP:N", once the last pass begins the loop is
+  // switched off so that pass plays on into the next marker.
+  _countLoopPass(previousTime, currentTime) {
+    const loop = this.state.loop;
+    const range = this._loopBeatRange;
+    if (!loop?.active || loop.source !== "cue" || !loop.count || !range) return;
+    const wrapped = currentTime < previousTime - 0.5 &&
+      previousTime >= range.end - 2 && currentTime <= range.start + 2;
+    if (!wrapped) return;
+    loop.pass = (loop.pass ?? 1) + 1;
+    console.log(`[ableton] Loop pass ${loop.pass}/${loop.count}`);
+    if (loop.pass >= loop.count) {
+      this.clearLoop().catch((err) => console.error("[ableton] Ending counted loop failed:", err.message));
+    } else this._broadcastNow();
   }
 
   _checkAutoStop(currentTime) {
@@ -539,8 +578,12 @@ export class AbletonBridge {
       for (const key of [...this._firedSongEnds]) {
         if (parseFloat(key) >= currentTime) this._firedSongEnds.delete(key);
       }
+      for (const key of [...this._firedPauses]) {
+        if (parseFloat(key) >= currentTime) this._firedPauses.delete(key);
+      }
     }
     this._lastSeenTime = currentTime;
+    this._countLoopPass(previousTime, currentTime);
 
     // The loop belongs to the LiveControl session, so every connected
     // performance device sees the same target and the host performs the jump.
@@ -585,6 +628,28 @@ export class AbletonBridge {
         this._scheduleJump(boundary, (overshoot) => this._performPendingJump("at", overshoot));
       } else if (stopsThere && this._scheduledJump) this._clearScheduledJump();
     }
+    // Set order ≠ arrangement order: a song that simply runs into the next
+    // one in Live (no SONG END / STOP) is followed by the next song of the
+    // SET instead — timed to land on the boundary. After the last song of
+    // the set, playback stops there instead of playing on into songs that
+    // aren't in the set.
+    if (!this.pendingJump && !this.stopAfterSong && !this.state.loop?.active &&
+        (!this._scheduledJump || this._scheduledJump.kind === "flow")) {
+      const flow = this._setFlowAt(currentTime);
+      if (flow && flow.boundary > currentTime) {
+        const next = flow.next;
+        this._scheduleJump(flow.boundary, next
+          ? (late) => {
+            console.log(`[ableton] "${flow.song.name}" ended → next in set: "${next.name}"`);
+            return this._moveTo(this._songTarget(next), "at", late);
+          }
+          : async () => {
+            console.log(`[ableton] End of the set after "${flow.song.name}" — stopping`);
+            await this.ableton.song.stopPlaying();
+          });
+        this._scheduledJump.kind = "flow";
+      } else if (this._scheduledJump?.kind === "flow") this._clearScheduledJump();
+    }
     if (this._scheduledJump) this._armScheduledJump();
 
     if (jumped) return;
@@ -623,6 +688,18 @@ export class AbletonBridge {
       }
     }
 
+    // +PAUSE markers (songs or sections): stop as playback reaches them and
+    // leave the playhead there, so Play carries on from that marker. Jumping
+    // straight onto one (a tap, a queued jump) doesn't count as reaching it.
+    for (const p of this._pauseMarkers()) {
+      const key = p.time.toFixed(4);
+      if (!this._firedPauses.has(key) && previousTime < p.time && currentTime >= p.time && !jumpingAt(p.time)) {
+        this._firedPauses.add(key);
+        this._pauseAt(p).catch((err) => console.error("[ableton] Pause marker failed:", err.message));
+        return;
+      }
+    }
+
     // SONG END markers don't pause on their own: playback carries on into the
     // next song of the setlist (display order, skipping excluded songs).
     // With Stop After Song on, the stop above handles the song end instead.
@@ -649,11 +726,59 @@ export class AbletonBridge {
           console.log(`[ableton] SONG END at beat ${marker.time.toFixed(2)} → "${nextSong.name}"`);
           this._moveTo(this._songTarget(nextSong), "quantized")
             .catch((err) => console.error("[ableton] Song-end jump failed:", err.message));
+        } else if (!song.excluded) {
+          // Last song of the set: stop here instead of playing on into
+          // songs that aren't in the set (or a reordered set's earlier songs).
+          console.log(`[ableton] SONG END at beat ${marker.time.toFixed(2)} — end of the set`);
+          this._stopAtSongEnd(song, "End of the set")
+            .catch((err) => console.error("[ableton] End-of-set stop failed:", err.message));
         }
         return;
       }
     }
 
+  }
+
+  // For a song that ends where the next song in the arrangement starts (no
+  // SONG END / STOP of its own): if that arrangement neighbour isn't the next
+  // song of the set, return { song, boundary, next } (next null = set over).
+  _setFlowAt(beat) {
+    const chrono = [...this.setlist].sort((a, b) => a.time - b.time);
+    let i = -1;
+    for (let k = 0; k < chrono.length; k++) if (chrono[k].time <= beat) i = k;
+    const song = chrono[i];
+    const arrNext = chrono[i + 1];
+    if (!song || !arrNext || song.excluded) return null;
+    if (song.songEndMarkers.length || song.stopMarkers.some((s) => s.time > song.time)) return null;
+    const idx = this.setlist.indexOf(song);
+    const setNext = this.setlist.slice(idx + 1).find((s) => !s.excluded) || null;
+    if (setNext === arrNext) return null;
+    return { song, boundary: arrNext.time, next: setNext };
+  }
+
+  // Back to the arrangement's own order (forgets the saved order).
+  resetOrder() {
+    this.setlist.sort((a, b) => a.time - b.time);
+    this._broadcastNow();
+  }
+
+  _pauseMarkers() {
+    const out = [];
+    for (const song of this.setlist) {
+      if (song.excluded) continue;
+      if (song.pause) out.push({ time: song.time, label: song.name });
+      for (const s of song.sections) if (s.pause) out.push({ time: s.time, label: `${song.name} · ${s.name}` });
+    }
+    return out;
+  }
+
+  async _pauseAt(marker) {
+    this._clearScheduledJump();
+    this._clearScheduledStop();
+    await this.ableton.song.stopPlaying();
+    this.state.isPlaying = false;
+    console.log(`[ableton] Paused at "${marker.label}" (+PAUSE)`);
+    await this._cueStopped(marker.time);
   }
 
   // Where the song containing `beat` ends: the earliest of its STOP markers,
@@ -1169,6 +1294,13 @@ export class AbletonBridge {
         isGuide: s.isGuide, members: s.members,
         sends: Object.fromEntries(Object.entries(s.sends).map(([ri, send]) => [ri, { value: send.value, display: send.display }])),
       })),
+      controls: (mixer.controls || []).map((c) => ({
+        key: c.key, track: c.track, trackKey: c.trackKey, color: c.color, device: c.device,
+        params: c.params.map((p) => ({
+          key: p.key, name: p.name, value: p.value, display: p.display,
+          min: p.min, max: p.max, quantized: p.quantized, items: p.items,
+        })),
+      })),
     };
   }
 
@@ -1239,8 +1371,96 @@ export class AbletonBridge {
         }
       })));
     }
+    const controls = await this._loadControls([...tracks, ...returns]);
     if (seq !== this._connectSeq) throw new Error("Live reconnected while loading the mixer");
-    return { returns: monitorReturns, strips, min: Number(min), max: Number(max), scale };
+    return { returns: monitorReturns, strips, min: Number(min), max: Number(max), scale, controls };
+  }
+
+  /**
+   * Performer controls: devices you opt in by renaming them in Live with
+   * "+CONTROL" (e.g. a Utility on the click named "Click Gain +CONTROL").
+   * "+CONTROL[Gain, Mute]" exposes only those parameters. Only top-level
+   * devices on tracks and return tracks; nothing else becomes settable.
+   */
+  async _loadControls(tracks) {
+    const out = [];
+    for (const track of tracks) {
+      const devices = await Promise.resolve(track.get?.("devices")).catch(() => []);
+      for (const device of Array.isArray(devices) ? devices : []) {
+        const devName = String(device.raw?.name || "");
+        const m = devName.match(/\+CONTROL(?:\[([^\]]*)\])?/i);
+        if (!m) continue;
+        const only = m[1] ? m[1].split(",").map((s) => s.trim().toLowerCase()).filter(Boolean) : null;
+        const params = await device.get("parameters").catch(() => []);
+        const chosen = only
+          ? only.map((n) => params.find((p) => String(p.raw?.name || "").toLowerCase() === n)).filter(Boolean)
+          : params;
+        const loaded = await Promise.all(chosen.map(async (param) => {
+          const quantized = !!param.raw.is_quantized;
+          const [min, max, items] = await Promise.all([
+            param.get("min").catch(() => 0), param.get("max").catch(() => 1),
+            quantized ? param.get("value_items").catch(() => []) : [],
+          ]);
+          const value = Number(param.raw.value);
+          const rawName = String(param.raw.name || "");
+          return {
+            key: String(param.raw.id), param, value,
+            name: rawName === "Device On" ? "On" : rawName,
+            min: Number(min), max: Number(max), quantized,
+            items: Array.isArray(items) ? items.map(String) : [],
+            display: await this._sendDisplay(param, value), busy: false, dirty: false,
+          };
+        }));
+        if (!loaded.length) continue;
+        const rawTrackName = String(track.raw?.name || "");
+        const trackName = rawTrackName.replace(/\s*\+[A-Z]+\b/gi, "").trim();
+        // Same key as the track's mixer strip (all guide tracks share "guide"),
+        // so a strip's channel view can find its devices.
+        const trackKey = /\+(?:LOOPGUIDE|JUMPGUIDE|GUIDE)\b/i.test(rawTrackName) ? "guide" : String(track.raw?.id);
+        const control = {
+          key: String(device.raw.id), track: trackName, trackKey, color: track.raw?.color ?? null,
+          device: devName.replace(/\s*\+CONTROL(?:\[[^\]]*\])?/i, "").trim() || String(device.raw.class_name || "Device"),
+          params: loaded,
+        };
+        for (const entry of loaded) {
+          const unsub = await entry.param.addListener("value", (v) => this._onParamChanged(entry, Number(v))).catch(() => null);
+          if (unsub) this._mixerUnsubs.push(unsub);
+        }
+        out.push(control);
+      }
+    }
+    return out;
+  }
+
+  _onParamChanged(entry, value) {
+    if (entry.value === value && entry.display) return;
+    entry.value = value;
+    if (entry.busy) { entry.dirty = true; return; }
+    entry.busy = true;
+    (async () => {
+      do {
+        entry.dirty = false;
+        entry.display = await this._sendDisplay(entry.param, entry.value);
+      } while (entry.dirty);
+      entry.busy = false;
+      this.onMixerChange({ type: "param", key: entry.key, value: entry.value, display: entry.display });
+    })();
+    this.onMixerChange({ type: "param", key: entry.key, value, display: null });
+  }
+
+  async setControlParam(key, value) {
+    const mixer = await this._mixer;
+    if (!mixer) throw new Error("Open the mixer first");
+    const entry = mixer.controls.flatMap((c) => c.params).find((p) => p.key === String(key));
+    if (!entry) throw new Error("Only +CONTROL device parameters can be changed");
+    let v = Number(value);
+    if (!Number.isFinite(v)) throw new Error("Invalid value");
+    v = Math.min(entry.max, Math.max(entry.min, v));
+    if (entry.quantized) v = Math.round(v);
+    await entry.param.set("value", v);
+    entry.display = null;
+    this._onParamChanged(entry, v);
+    return v;
   }
 
   async _sendDisplay(param, value) {

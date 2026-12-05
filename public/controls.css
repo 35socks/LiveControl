@@ -1,0 +1,153 @@
+/* controls.css — plugin controls (controls-ui.js): knobs, switches, device
+ * cards, track groups and the channel view. Theme variables: style.css. */
+
+/* ── Plugins tab on /mixer ─────────────────────────────────────────────── */
+.lcc-devices { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 16px 24px; display: flex; flex-direction: column; gap: 22px; }
+.lcc-group-head { display: flex; align-items: center; gap: 10px; margin: 0 2px 10px; }
+.lcc-group-dot { width: 10px; height: 10px; border-radius: 3px; background: var(--tc, var(--text3)); box-shadow: 0 0 12px color-mix(in srgb, var(--tc, transparent) 60%, transparent); }
+.lcc-group-name { font-weight: 700; font-size: 15px; letter-spacing: .01em; }
+.lcc-group-count { font: 700 9.5px var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--text3); }
+.lcc-group-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+
+/* ── Device card ───────────────────────────────────────────────────────── */
+.lcc-card {
+  position: relative; display: flex; flex-direction: column; gap: 14px; padding: 14px 14px 16px;
+  border-radius: 18px; border: 1px solid var(--border);
+  background:
+    radial-gradient(120% 70% at 0% 0%, color-mix(in srgb, var(--tc, var(--accent)) 11%, transparent), transparent 60%),
+    linear-gradient(180deg, var(--bg2), color-mix(in srgb, var(--bg2) 70%, var(--bg)));
+  box-shadow: 0 10px 30px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.04);
+  transition: filter .2s, opacity .2s;
+}
+.lcc-card.is-bypassed .lcc-knobs, .lcc-card.is-bypassed .lcc-choices, .lcc-card.is-bypassed .lcc-toggles { filter: grayscale(1); opacity: .45; }
+.lcc-head { display: flex; align-items: center; gap: 10px; }
+.lcc-cap { width: 4px; align-self: stretch; border-radius: 2px; background: var(--tc, var(--border2)); box-shadow: 0 0 10px color-mix(in srgb, var(--tc, transparent) 55%, transparent); }
+.lcc-titles { flex: 1; min-width: 0; }
+.lcc-device { font-weight: 700; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lcc-track { font: 700 9.5px var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--text3); margin-top: 2px; }
+.lcc-power {
+  width: 38px; height: 38px; border-radius: 50%; border: 1px solid var(--border2); cursor: pointer;
+  background: var(--bg3); color: var(--text3); font-size: 15px; transition: all .15s;
+}
+.lcc-power[aria-pressed="true"] { color: var(--tc, var(--green)); border-color: var(--tc, var(--green)); box-shadow: 0 0 14px color-mix(in srgb, var(--tc, var(--green)) 45%, transparent), inset 0 0 8px color-mix(in srgb, var(--tc, var(--green)) 25%, transparent); }
+
+.lcc-knobs { display: grid; grid-template-columns: repeat(auto-fill, minmax(86px, 1fr)); gap: 12px 6px; }
+.lcc-choices { display: flex; flex-direction: column; gap: 10px; }
+.lcc-toggles { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; }
+
+/* ── Knob ──────────────────────────────────────────────────────────────── */
+.lcc-knob { display: flex; flex-direction: column; align-items: center; gap: 4px; --knob: 84px; }
+.lcc-dial { position: relative; width: var(--knob); height: var(--knob); touch-action: none; cursor: ns-resize; outline: none; border-radius: 50%; }
+.lcc-dial svg { width: 100%; height: 100%; overflow: visible; }
+.lcc-arc-bg { fill: none; stroke: var(--bg4); stroke-width: 7; stroke-linecap: round; }
+.lcc-arc { fill: none; stroke: var(--tc, var(--accent)); stroke-width: 7; stroke-linecap: round; filter: drop-shadow(0 0 4px color-mix(in srgb, var(--tc, var(--accent)) 70%, transparent)); transition: stroke-dasharray .05s; }
+.lcc-knob-cap { fill: var(--bg3); stroke: var(--border2); stroke-width: 1; filter: drop-shadow(0 3px 6px rgba(0,0,0,.6)); }
+.lcc-pointer { stroke: var(--text); stroke-width: 3.5; stroke-linecap: round; }
+.lcc-val {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); margin-top: 13px;
+  font: 700 9.5px var(--font-mono); color: var(--text2); white-space: nowrap; pointer-events: none;
+}
+.lcc-name { font-size: 12px; font-weight: 600; color: var(--text2); text-align: center; line-height: 1.2; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lcc-knob.is-active .lcc-name, .lcc-dial:focus-visible + .lcc-name { color: var(--text); }
+.lcc-dial:focus-visible { box-shadow: 0 0 0 3px var(--accent-dim); }
+.lcc-knob.is-active .lcc-val { color: var(--text); }
+
+/* ── Switch (LED button) ───────────────────────────────────────────────── */
+.lcc-toggle {
+  display: flex; align-items: center; gap: 9px; min-height: 46px; padding: 0 12px; cursor: pointer; text-align: left;
+  border: 1px solid var(--border2); border-radius: 12px; background: var(--bg3); color: var(--text2);
+  font: 600 13px var(--font-sans); transition: all .15s;
+}
+.lcc-toggle:active { transform: scale(.98); }
+.lcc-led { width: 10px; height: 10px; border-radius: 50%; background: var(--bg4); box-shadow: inset 0 1px 2px rgba(0,0,0,.6); flex: none; transition: all .15s; }
+.lcc-toggle-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lcc-toggle-state { font: 700 10px var(--font-mono); color: var(--text3); letter-spacing: .06em; text-transform: uppercase; }
+.lcc-toggle[aria-pressed="true"] { color: var(--text); border-color: color-mix(in srgb, var(--tc, var(--green)) 70%, transparent); background: color-mix(in srgb, var(--tc, var(--green)) 14%, var(--bg3)); }
+.lcc-toggle[aria-pressed="true"] .lcc-led { background: var(--tc, var(--green)); box-shadow: 0 0 10px var(--tc, var(--green)); }
+.lcc-toggle[aria-pressed="true"] .lcc-toggle-state { color: var(--tc, var(--green)); }
+
+/* ── Choice (segmented / menu) ─────────────────────────────────────────── */
+.lcc-choice-name { display: flex; flex-direction: column; gap: 6px; font-size: 12px; font-weight: 600; color: var(--text2); }
+.lcc-seg { display: flex; padding: 3px; gap: 2px; border-radius: 11px; background: var(--bg); border: 1px solid var(--border); margin-top: 6px; }
+.lcc-seg button {
+  flex: 1; min-height: 36px; border: 0; border-radius: 8px; background: transparent; color: var(--text2);
+  font: 600 12.5px var(--font-sans); cursor: pointer; transition: all .15s;
+}
+.lcc-seg button[aria-checked="true"] { background: var(--tc, var(--bg4)); color: #0a0a0a; box-shadow: 0 2px 8px color-mix(in srgb, var(--tc, #000) 40%, transparent); }
+.lcc-select {
+  height: 40px; padding: 0 30px 0 12px; border: 1px solid var(--border2); border-radius: 10px; color: var(--text);
+  background: var(--bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23888'%3E%3Cpath d='M7 10l5 5 5-5z'/%3E%3C/svg%3E") no-repeat right 8px center / 18px;
+  font: 600 13px var(--font-sans); appearance: none; -webkit-appearance: none;
+}
+
+.locked .lcc-dial, .locked .lcc-toggle, .locked .lcc-seg button, .locked .lcc-select, .locked .lcc-power { cursor: not-allowed; }
+.locked .lcc-card, .lcc-devices.locked .lcc-card { filter: saturate(.5); }
+
+/* ── Channel view (tap a track name in the mixer) ──────────────────────── */
+.lcc-sheet-wrap { position: fixed; inset: 0; z-index: 900; display: flex; align-items: center; justify-content: center; }
+.lcc-sheet-backdrop { position: absolute; inset: 0; background: rgba(0,0,0,.55); backdrop-filter: blur(6px); opacity: 0; transition: opacity .16s; }
+.lcc-sheet {
+  position: relative; width: min(920px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); display: flex; flex-direction: column;
+  border-radius: 22px; border: 1px solid var(--border2); overflow: hidden;
+  background: radial-gradient(90% 60% at 0% 0%, color-mix(in srgb, var(--tc, var(--accent)) 12%, transparent), transparent 60%), var(--bg);
+  box-shadow: 0 40px 100px rgba(0,0,0,.7);
+  transform: translateY(14px) scale(.98); opacity: 0; transition: transform .2s cubic-bezier(.2,.9,.3,1.1), opacity .16s;
+}
+.lcc-sheet-wrap.is-open .lcc-sheet-backdrop { opacity: 1; }
+.lcc-sheet-wrap.is-open .lcc-sheet { transform: none; opacity: 1; }
+.lcc-sheet-wrap.is-closing .lcc-sheet-backdrop, .lcc-sheet-wrap.is-closing .lcc-sheet { opacity: 0; }
+.lcc-sheet-head { display: flex; align-items: center; gap: 12px; padding: 16px 16px 14px 18px; border-bottom: 1px solid var(--border); }
+.lcc-sheet-cap { width: 6px; height: 34px; border-radius: 3px; background: var(--tc, var(--border2)); box-shadow: 0 0 14px color-mix(in srgb, var(--tc, transparent) 60%, transparent); }
+.lcc-sheet-titles { flex: 1; min-width: 0; }
+.lcc-sheet-name { font-size: 21px; font-weight: 700; }
+.lcc-sheet-sub { font-size: 12px; color: var(--text3); margin-top: 2px; }
+.lcc-sheet-close { width: 42px; height: 42px; border-radius: 50%; border: 1px solid var(--border2); background: var(--bg2); color: var(--text2); font-size: 17px; cursor: pointer; }
+.lcc-sheet-close:hover { color: var(--text); border-color: var(--text3); }
+.lcc-sheet-body { flex: 1; min-height: 0; display: flex; gap: 16px; padding: 16px; overflow: auto; }
+.lcc-sheet-fader { flex: none; width: 130px; min-height: 360px; display: flex; border-radius: 16px; background: var(--bg2); border: 1px solid var(--border); }
+.lcc-sheet-fader .mx-strip { max-width: none; }
+.lcc-sheet-fader .mx-strip:hover { background: none; }
+.lcc-sheet-fader .mx-scroller { display: none; }
+.lcc-sheet-fx { flex: 1; min-width: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; align-content: start; }
+.lcc-empty { grid-column: 1 / -1; text-align: center; padding: 36px 20px; color: var(--text2); border: 1px dashed var(--border2); border-radius: 16px; }
+.lcc-empty i { font-size: 26px; color: var(--text3); margin-bottom: 10px; }
+.lcc-hint { font-size: 12.5px; color: var(--text3); margin-top: 6px; line-height: 1.5; }
+.lcc-empty code { font-family: var(--font-mono); font-size: 12px; color: var(--text); background: var(--bg3); padding: 2px 6px; border-radius: 5px; }
+@media (max-width: 640px) {
+  .lcc-sheet-wrap { align-items: flex-end; }
+  .lcc-sheet { width: 100vw; max-height: 92dvh; border-radius: 22px 22px 0 0; }
+  .lcc-sheet-body { flex-direction: column; }
+  .lcc-sheet-fader { width: 100%; min-height: 120px; }
+  .lcc-group-cards, .lcc-sheet-fx { grid-template-columns: 1fr; }
+  .lcc-knob { --knob: 76px; }
+}
+
+/* ── Mixer strips: tappable track names + FX badge ─────────────────────── */
+.mx-strip-head.is-tappable { cursor: pointer; border-radius: 10px; transition: background .15s; }
+.mx-strip-head.is-tappable:hover { background: rgba(255,255,255,.05); }
+.mx-strip-head.is-tappable:focus-visible { outline: 2px solid var(--accent); }
+.mx-fx-badge {
+  font: 700 8.5px var(--font-mono); letter-spacing: .12em; padding: 2px 5px; border-radius: 4px;
+  color: #0a0a0a; background: var(--tc, var(--text2)); box-shadow: 0 0 8px color-mix(in srgb, var(--tc, transparent) 50%, transparent);
+}
+.mx-console.is-rows .mx-fx-badge { margin-left: auto; }
+
+/* ── Canvas Plugin widget ──────────────────────────────────────────────── */
+.cv-plugin { position: absolute; inset: 0; overflow: auto; padding: 6px; display: flex; flex-direction: column; }
+.cv-plugin > .lcc-card { flex: 1; box-shadow: none; }
+.cv-plugin-empty { margin: auto; padding: 12px; color: var(--text3); font-size: 13px; text-align: center; }
+.cv-plugin.is-big { flex-direction: row; gap: 8px; align-items: stretch; container-type: size; }
+.cv-plugin-cell { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; }
+.cv-plugin.is-big .lcc-knob { --knob: min(70cqh, 40cqw); }
+.cv-plugin.is-big .lcc-val { font-size: max(10px, 4cqh); margin-top: 0; }
+.cv-plugin.is-big .lcc-name { font-size: max(12px, 5cqh); }
+.cv-plugin.is-big .lcc-toggle { width: 100%; height: 100%; justify-content: center; flex-direction: column; gap: 10px; font-size: max(14px, 7cqh); border-radius: 18px; }
+.cv-plugin.is-big .lcc-led { width: 18px; height: 18px; }
+.cv-plugin.is-big .lcc-toggle-name { flex: none; }
+.cv-plugin.is-big .lcc-choice { width: 100%; }
+/* fixes: readout centred on the cap (pointer is a rim tick), roomy channel fader */
+.lcc-val { margin-top: 0; font-size: 10px; }
+.lcc-sheet-fader .mx-scale { display: none; }
+.lcc-sheet-fader .mx-console { padding: 0 6px 8px; justify-content: center; }
+.lcc-sheet-fader .mx-strip { flex: 1 1 auto; }
+@media (max-width: 640px) { .lcc-sheet-fader { min-height: 0; } .lcc-sheet-fader .mx-console { padding: 4px; } }

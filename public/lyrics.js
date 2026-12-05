@@ -61,6 +61,7 @@ function connect() {
     }
   };
   ws.onclose = () => {
+    window.LCNav?.setConnected(false);
     wsOpen = false;
     updateMessage();
     setTimeout(connect, reconnectDelay);
@@ -321,6 +322,7 @@ function applyLocked() {
   $('lock-btn').setAttribute('aria-pressed', String(locked));
   $('lock-btn').querySelector('.i-locked').classList.toggle('hidden', !locked);
   $('lock-btn').querySelector('.i-unlocked').classList.toggle('hidden', locked);
+  $('lock-btn').querySelector('.mb-label').textContent = locked ? 'Locked' : 'Lock';
   inner.classList.toggle('is-locked', locked);
 }
 $('lock-btn').addEventListener('click', () => { locked = !locked; store.set('locked', locked ? '1' : '0'); applyLocked(); });
@@ -358,6 +360,8 @@ window.addEventListener('resize', () => { if (view) view.activeIdx = -2; });
 function updateControls() {
   $('play-btn').querySelector('.i-play').classList.toggle('hidden', !!state.isPlaying);
   $('play-btn').querySelector('.i-stop').classList.toggle('hidden', !state.isPlaying);
+  $('play-btn').querySelector('.mb-label').textContent = state.isPlaying ? 'Stop' : 'Play';
+  window.LCNav?.setConnected(!!state.connected);
 }
 
 function updateMessage() {

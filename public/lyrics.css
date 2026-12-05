@@ -113,3 +113,9 @@
   .lyrics-btn, .lyrics-select { height: 36px; min-width: 36px; }
 }
 .is-locked .clickable { cursor: default; }
+
+/* 3.2: the shared menu bar sits above the lyrics (no longer an overlay) */
+.lyrics-page .lc-nav { flex-shrink: 0; }
+.lyrics-inner { padding-top: 28px; }
+.lyrics-pop { left: auto; right: 0; top: 42px; z-index: 60; box-shadow: 0 14px 34px rgba(0,0,0,.5); }
+#lock-btn[aria-pressed="true"], #lock-btn[aria-pressed="true"] .mb-icon { color: var(--yellow); }

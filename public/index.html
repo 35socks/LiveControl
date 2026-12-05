@@ -46,6 +46,7 @@
       <p class="modal-title">Jump to song?</p>
       <p class="modal-song-name" id="modal-song-name"></p>
       <div class="modal-actions">
+        <button class="btn-secondary btn-next-song" id="modal-next" title="Don't jump now — play it after the current song">Play next</button>
         <button class="btn-secondary" id="modal-cancel">Cancel</button>
         <button class="btn-primary" id="modal-confirm">Jump</button>
       </div>
@@ -89,30 +90,20 @@
   <!-- Main app -->
   <div id="app" class="app hidden">
 
-    <header class="header">
-      <div class="header-left">
-        <div class="logo">LC</div>
-        <h1 class="header-title" id="setlist-name" title="Click to rename setlist">Setlist</h1>
-      </div>
-      <div class="header-right">
-        <!-- Shown while Stop After Song is armed (the toggle itself lives in Settings) -->
-        <button class="sas-pill hidden" id="sas-pill" type="button" title="Playback stops at the end of this song. Click to cancel.">
-          <i class="fa-solid fa-circle-stop" aria-hidden="true"></i><span>Stopping after song</span><i class="fa-solid fa-xmark sas-x" aria-hidden="true"></i>
-        </button>
-        <nav class="menubar" aria-label="Main menu">
-          <button class="mb-item" id="comms-btn" type="button" data-comms-open title="Comms: quick messages to crew and band" aria-label="Comms"><i class="fa-solid fa-comment-dots mb-icon" aria-hidden="true"></i><span class="mb-label">Comms</span></button>
-          <button class="mb-item" id="settings-btn" type="button" title="Settings" aria-label="Settings" aria-haspopup="true" aria-expanded="false"><i class="fa-solid fa-sliders mb-icon" aria-hidden="true"></i><span class="mb-label">Settings</span></button>
-          <a class="mb-item" id="mixer-btn" href="/mixer" title="In-ear monitor mixer (sends to +RETURN returns only)" aria-label="Mixer"><i class="fa-solid fa-headphones mb-icon" aria-hidden="true"></i><span class="mb-label">Mixer</span></a>
-          <a class="mb-item" id="canvas-link" href="/canvas" title="Your own custom views (big buttons, crew displays…)" aria-label="Canvas"><i class="fa-solid fa-table-cells-large mb-icon" aria-hidden="true"></i><span class="mb-label">Canvas</span></a>
-          <a class="mb-item" id="lyrics-link" href="/lyrics" title="Open synchronized lyrics" aria-label="Lyrics"><i class="fa-solid fa-microphone-lines mb-icon" aria-hidden="true"></i><span class="mb-label">Lyrics</span></a>
-          <button class="mb-item" id="view-toggle" type="button" aria-pressed="false" aria-label="Performance view" title="Performance view"><i class="fa-solid fa-display mb-icon vt-icon" aria-hidden="true"></i><span class="mb-label vt-label">Performance</span></button>
-        </nav>
-        <div class="conn-status">
-          <div class="conn-dot" id="conn-dot"></div>
-          <span class="conn-label" id="conn-label">Connecting</span>
-        </div>
+    <header class="header lc-nav" data-page="setlist">
+      <h1 class="header-title" id="setlist-name" data-nav-title title="Click to rename setlist">Setlist</h1>
+      <!-- Shown while Stop After Song is armed (the toggle itself lives in Settings) -->
+      <button class="sas-pill hidden" id="sas-pill" type="button" title="Playback stops at the end of this song. Click to cancel.">
+        <i class="fa-solid fa-circle-stop" aria-hidden="true"></i><span>Stopping after song</span><i class="fa-solid fa-xmark sas-x" aria-hidden="true"></i>
+      </button>
+      <button class="mb-item" id="view-toggle" type="button" aria-pressed="false" aria-label="Performance view" title="Performance view"><i class="fa-solid fa-display mb-icon vt-icon" aria-hidden="true"></i><span class="mb-label vt-label">Performance</span></button>
+      <button class="mb-item" id="settings-btn" type="button" title="Settings" aria-label="Settings" aria-haspopup="true" aria-expanded="false"><i class="fa-solid fa-sliders mb-icon" aria-hidden="true"></i><span class="mb-label">Settings</span></button>
+      <div class="conn-status" data-nav-end>
+        <div class="conn-dot" id="conn-dot"></div>
+        <span class="conn-label" id="conn-label">Connecting</span>
       </div>
     </header>
+    <script src="nav.js"></script>
 
     <!-- Settings menu -->
     <div id="settings-menu" class="settings-menu hidden" role="dialog" aria-label="Settings">
@@ -134,6 +125,9 @@
       <div class="settings-divider"></div>
       <button class="settings-item" id="settings-reload" type="button" title="Re-read songs, sections and markers from the Live set">
         <i class="fa-solid fa-rotate settings-icon" aria-hidden="true"></i> Reload setlist from Live
+      </button>
+      <button class="settings-item" id="settings-reset-order" type="button" title="Put the songs back in the order they appear in Live's arrangement (skipped songs stay skipped)">
+        <i class="fa-solid fa-arrow-down-1-9 settings-icon" aria-hidden="true"></i> Reset order to Live's arrangement
       </button>
       <button class="settings-item" id="qr-btn" type="button" title="Show a QR code to open LiveControl on a phone or tablet">
         <i class="fa-solid fa-qrcode settings-icon" aria-hidden="true"></i> Connect a device
@@ -173,6 +167,7 @@
       <div class="performance-eyebrow">NOW PLAYING</div>
       <h1 id="performance-song">Ready</h1>
       <div id="performance-section" class="performance-section">Waiting for section</div>
+      <div id="performance-desc" class="performance-desc hidden"></div>
       <div id="performance-loop" class="performance-loop hidden"></div>
       <div id="performance-note" class="performance-note hidden" role="status" aria-live="polite">
         <span class="note-label">Note</span><span class="note-text"></span><span class="note-when"></span>

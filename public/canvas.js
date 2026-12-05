@@ -546,6 +546,205 @@ const WIDGETS = {
   }),
 };
 
+/* Mixer widget (mixer-core.js provides window.LCMixer).
+ * Choices are saved by name — the in-ear mix (return track), tracks and
+ * +CONTROL parameters — because Live's internal ids change between launches. */
+const paramName = (c, p) => `${c.track}/${c.device}/${p.name}`;
+
+function resolveMixerChoice(m, opts) {
+  const mixName = String(opts.mix || '');
+  const ret = (mixName && m.returns.find((r) => r.name === mixName)) || m.returns[0] || null;
+  const items = [];
+  for (const it of Array.isArray(opts.items) ? opts.items : []) {
+    if (it.startsWith('send:')) {
+      const t = m.tracks.find((x) => x.name === it.slice(5));
+      if (t) items.push(`send:${t.key}`);
+    } else if (it.startsWith('param:')) {
+      for (const c of m.controls) for (const p of c.params) if (paramName(c, p) === it.slice(6)) items.push(`param:${p.key}`);
+    }
+  }
+  return { returnIndex: ret?.index ?? null, items: items.length ? items : null };
+}
+
+async function mixerPicker(container, widget, apply) {
+  container.replaceChildren(h('p', 'cv-hint', 'Loading the mixer from Live…'));
+  let m;
+  try { m = await window.LCMixer.load(); }
+  catch (e) { container.replaceChildren(h('p', 'cv-hint', `Mixer unavailable: ${e.message}`)); return; }
+  const opts = withDefaults(widget);
+  const chosen = new Set(Array.isArray(opts.items) ? opts.items : []);
+  container.replaceChildren();
+
+  const mixLabel = h('label', null, 'In-ear mix');
+  const select = h('select');
+  for (const r of m.returns) { const op = h('option', null, r.name); op.value = r.name; select.appendChild(op); }
+  if (!m.returns.length) { const op = h('option', null, 'No +RETURN tracks'); op.value = ''; select.appendChild(op); }
+  select.value = opts.mix && m.returns.some((r) => r.name === opts.mix) ? opts.mix : (m.returns[0]?.name || '');
+  mixLabel.appendChild(select);
+  container.appendChild(mixLabel);
+
+  const save = () => {
+    const items = [];
+    container.querySelectorAll('input[data-item]').forEach((cb) => { if (cb.checked) items.push(cb.dataset.item); });
+    apply({ mix: select.value, items });
+  };
+  select.addEventListener('change', save);
+
+  const group = (title, hint, rows) => {
+    const box = h('div', 'cv-pick');
+    box.appendChild(h('div', 'cv-pick-title', title));
+    if (hint) box.appendChild(h('div', 'cv-hint', hint));
+    for (const [item, text] of rows) {
+      const label = h('label', 'inline');
+      const cb = h('input');
+      cb.type = 'checkbox';
+      cb.dataset.item = item;
+      cb.checked = chosen.has(item);
+      cb.addEventListener('change', save);
+      label.append(cb, document.createTextNode(text));
+      box.appendChild(label);
+    }
+    container.appendChild(box);
+  };
+  group('Tracks', 'None ticked = every track', m.tracks.map((t) => [`send:${t.name}`, t.name]));
+  if (m.controls.length) {
+    group('Performer controls', 'Devices named +CONTROL in Live',
+      m.controls.flatMap((c) => c.params.map((p) => [`param:${paramName(c, p)}`, `${c.track} · ${c.device} · ${p.name}`])));
+  } else {
+    container.appendChild(h('p', 'cv-hint', 'Tip: name a device “… +CONTROL” in Live (e.g. a Utility on the click) to control it here.'));
+  }
+}
+
+WIDGETS.mixer = {
+  name: 'Mixer', group: 'Mixer', desc: 'In-ear sends and +CONTROL device controls — pick the mix and which tracks', size: [8, 5],
+  defaults: { label: '', showLabel: true, color: '', mix: '', items: [], layout: 'auto' },
+  fields: [F.label, F.showLabel,
+    { key: 'layout', type: 'select', label: 'Faders', choices: [['auto', 'Automatic'], ['console', 'Vertical (console)'], ['rows', 'Horizontal (rows)']] },
+    { key: 'mixer', type: 'custom', render: mixerPicker }],
+  create(body, w) {
+    const root = h('div', 'cv-mixer');
+    body.appendChild(root);
+    let resolved = { returnIndex: null };
+    const inst = window.LCMixer.create(root, {
+      layout: w.options.layout || 'auto', compact: true, locked: !canAct(),
+      empty: 'Nothing to show — tap Edit, then this widget, to pick tracks',
+      onOpen: (key) => { if (!editing) window.LCControls?.openChannel(key, { returnIndex: resolved.returnIndex, locked: () => !canAct() }); },
+    });
+    let wasConnected = null, locked = null;
+    const start = async () => {
+      try {
+        const m = await window.LCMixer.load();
+        resolved = resolveMixerChoice(m, w.options);
+        inst.set(resolved);
+      } catch { inst.reload(); }
+    };
+    return {
+      update() {
+        if (state.connected !== wasConnected) { wasConnected = state.connected; if (state.connected) start(); }
+        const l = !canAct();
+        if (l !== locked) { locked = l; inst.setLocked(l); }
+      },
+      destroy() { inst.destroy(); },
+    };
+  },
+};
+
+/* Plugin controls widget: one +CONTROL device (or chosen parameters of it)
+ * as knobs / switches. Saved by "track/device" name and parameter names. */
+const deviceName = (c) => `${c.track}/${c.device}`;
+
+async function pluginPicker(container, widget, apply) {
+  container.replaceChildren(h('p', 'cv-hint', 'Loading plugin controls from Live…'));
+  let m;
+  try { m = await window.LCMixer.load(); }
+  catch (e) { container.replaceChildren(h('p', 'cv-hint', `Unavailable: ${e.message}`)); return; }
+  container.replaceChildren();
+  if (!m.controls.length) {
+    container.appendChild(h('p', 'cv-hint', 'No plugin controls yet. In Live, rename a device to include “+CONTROL” (e.g. “Utility +CONTROL”), then reload the setlist.'));
+    return;
+  }
+  const opts = withDefaults(widget);
+  const devLabel = h('label', null, 'Plugin');
+  const select = h('select');
+  for (const c of m.controls) { const op = h('option', null, `${c.track} · ${c.device}`); op.value = deviceName(c); select.appendChild(op); }
+  select.value = m.controls.some((c) => deviceName(c) === opts.device) ? opts.device : deviceName(m.controls[0]);
+  devLabel.appendChild(select);
+  container.appendChild(devLabel);
+  const box = h('div', 'cv-pick');
+  container.appendChild(box);
+  const chosen = new Set(Array.isArray(opts.params) ? opts.params : []);
+  const save = () => {
+    const params = [...box.querySelectorAll('input[data-p]')].filter((cb) => cb.checked).map((cb) => cb.dataset.p);
+    apply({ device: select.value, params });
+  };
+  const fill = () => {
+    const c = m.controls.find((x) => deviceName(x) === select.value);
+    box.replaceChildren(h('div', 'cv-pick-title', 'Controls'), h('div', 'cv-hint', 'None ticked = the whole plugin. Tick one for a single big control.'));
+    for (const p of c?.params || []) {
+      const label = h('label', 'inline');
+      const cb = h('input');
+      cb.type = 'checkbox';
+      cb.dataset.p = p.name;
+      cb.checked = chosen.has(p.name);
+      cb.addEventListener('change', save);
+      label.append(cb, document.createTextNode(`${p.name}  (${window.LCControls.kindOf(p)})`));
+      box.appendChild(label);
+    }
+  };
+  select.addEventListener('change', () => { chosen.clear(); fill(); save(); });
+  fill();
+}
+
+WIDGETS.plugin = {
+  name: 'Plugin controls', group: 'Mixer', desc: 'Knobs and switches for a +CONTROL device in Live (e.g. a Utility on the click)', size: [4, 4],
+  defaults: { label: '', showLabel: false, color: '', device: '', params: [] },
+  fields: [F.label, F.showLabel, { key: 'plugin', type: 'custom', render: pluginPicker }],
+  create(body, w) {
+    const root = h('div', 'cv-plugin');
+    body.appendChild(root);
+    let parts = [], wasConnected = null, locked = null;
+    const clear = () => { parts.forEach((p) => p.destroy()); parts = []; root.replaceChildren(); };
+    const opts = { locked: () => !canAct() };
+    const start = async () => {
+      clear();
+      let m;
+      try { m = await window.LCMixer.load(); }
+      catch (e) { root.appendChild(h('div', 'cv-plugin-empty', e.message)); return; }
+      const c = m.controls.find((x) => deviceName(x) === w.options.device) || (!w.options.device && m.controls[0]);
+      if (!c) { root.appendChild(h('div', 'cv-plugin-empty', w.options.device ? `“${w.options.device}” not found — is it still named +CONTROL?` : 'Tap Edit, then this widget, to pick a plugin')); return; }
+      const wanted = Array.isArray(w.options.params) ? w.options.params : [];
+      if (wanted.length && wanted.length <= 3) {
+        // A few chosen controls: big, filling the widget.
+        root.classList.add('is-big');
+        for (const name of wanted) {
+          const p = c.params.find((x) => x.name === name);
+          if (!p) continue;
+          const ctl = window.LCControls.paramControl(c, p, opts);
+          parts.push(ctl);
+          const cell = h('div', `cv-plugin-cell kind-${ctl.kind}`);
+          cell.appendChild(ctl.el);
+          root.appendChild(cell);
+        }
+        const color = window.LCMixer.liveColor(c.color);
+        if (color) root.style.setProperty('--tc', color);
+      } else {
+        root.classList.remove('is-big');
+        const card = window.LCControls.deviceCard(c, { ...opts, params: wanted.length ? wanted : null });
+        parts.push(card);
+        root.appendChild(card.el);
+      }
+    };
+    return {
+      update() {
+        if (state.connected !== wasConnected) { wasConnected = state.connected; if (state.connected) start(); }
+        const l = !canAct();
+        if (l !== locked) { locked = l; root.classList.toggle('locked', l); }
+      },
+      destroy() { clear(); },
+    };
+  },
+};
+
 /* Comms widgets (comms.js provides window.LCComms) */
 const comms = window.LCComms;
 if (comms) {
@@ -925,7 +1124,7 @@ function setEditing(on) {
   editing = on;
   page.classList.toggle('editing', on);
   $('cv-edit').setAttribute('aria-pressed', String(on));
-  $('cv-edit').textContent = on ? 'Editing' : 'Edit';
+  $('cv-edit').querySelector('.mb-label').textContent = on ? 'Editing' : 'Edit';
   $('cv-editbar').classList.toggle('hidden', !on);
   if (on) {
     $('cv-cols').value = current.columns;
@@ -951,6 +1150,16 @@ function openPanel(widgetId) {
   body.replaceChildren();
   const opts = withDefaults(widget);
   for (const field of def?.fields || []) {
+    if (field.type === 'custom') {
+      const box = h('div', 'cv-custom-field');
+      body.appendChild(box);
+      field.render(box, widget, (patch) => {
+        widget.options = { ...widget.options, ...patch };
+        markDirty();
+        renderCanvas();
+      });
+      continue;
+    }
     const label = h('label', field.type === 'check' ? 'inline' : '');
     let input;
     if (field.type === 'check') {
@@ -1274,7 +1483,7 @@ function showMessage(text) {
 }
 function updateConnection() {
   const ok = wsOpen && state.connected;
-  $('cv-conn').classList.toggle('ok', ok);
+  $('cv-conn').className = `conn-dot ${ok ? 'connected' : 'disconnected'}`;
   $('cv-conn').title = !wsOpen ? 'Not connected to LiveControl' : state.connected ? 'Connected to Ableton Live' : 'Waiting for Ableton Live';
   clearTimeout(messageTimer);
   if (ok) showMessage('');
@@ -1308,6 +1517,10 @@ function connect() {
       lyrics = msg.payload && Array.isArray(msg.payload.tracks) ? msg.payload : { tracks: [] };
     } else if (msg.type === 'canvas') {
       onRemoteCanvas(msg.payload || {});
+    } else if (msg.type === 'mixer') {
+      window.LCMixer?.dispatch(msg.payload);
+      // Live reloaded tracks: rebuild mixer widgets so names re-resolve.
+      if (msg.payload?.type === 'reset' && !drag && current?.widgets.some((w) => w.type === 'mixer' || w.type === 'plugin')) renderCanvas();
     }
   };
   ws.onclose = () => {

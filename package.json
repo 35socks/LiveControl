@@ -1,6 +1,6 @@
 {
   "name": "livecontrol",
-  "version": "3.0.0",
+  "version": "3.4.0",
   "description": "Free self-hosted AbleSet clone — control Ableton Live from any device",
   "main": "server.js",
   "scripts": {

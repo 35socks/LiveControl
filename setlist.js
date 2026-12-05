@@ -19,13 +19,68 @@
  *                         playback reaches it, until the loop is switched off
  *                         (a song marker's region runs to its first section,
  *                         or to the song's end if it has none)
+ *   +LOOP:N             → as +LOOP, but plays the region N times, then plays on
+ *   +PAUSE              → playback pauses when it reaches this marker (cued
+ *                         there, so Play resumes from it)
  *   +SKIP, +END         → sections only (see below)
+ *
+ * AbleSet extras (see parseLocatorExtras): {description}, #tags, [color],
+ * [m:ss] duration, [nosong], [.class]; ">> Section" marks a quick section.
  */
 
 // "+LOOP" / "+LOOPFULL" as a word anywhere in the name ("+LOOPGUIDE" etc. don't match).
-const LOOP_FLAG = /(?:^|\s)\+(LOOPFULL|LOOP)\b/i;
-const NAME_FLAGS = /\s*\+(?:LOOPFULL|LOOP|SKIP|END)\b/gi;
+// An optional ":N" ("+LOOP:4") plays the region N times in total, then plays on.
+const LOOP_FLAG = /(?:^|\s)\+(LOOPFULL|LOOP)(?::(\d+))?\b/i;
+const NAME_FLAGS = /\s*\+(?:(?:LOOPFULL|LOOP)(?::\d+)?|SKIP|END|PAUSE)\b/gi;
 const loopModeOf = (name) => name.match(LOOP_FLAG)?.[1].toUpperCase() ?? null;
+const loopCountOf = (name) => {
+  const n = Number.parseInt(name.match(LOOP_FLAG)?.[2] ?? "", 10);
+  return Number.isInteger(n) && n > 0 ? n : null;
+};
+const pauseOf = (name) => /(?:^|\s)\+PAUSE\b/i.test(name);
+
+// AbleSet's locator colour names (Tailwind palette).
+export const LOCATOR_COLORS = [
+  "gray", "red", "orange", "amber", "yellow", "lime", "green", "emerald", "teal",
+  "cyan", "sky", "blue", "indigo", "violet", "purple", "fuchsia", "pink", "rose",
+];
+const COLOR_SET = new Set(LOCATOR_COLORS);
+
+/**
+ * AbleSet locator extras (all optional, removed from the shown name):
+ *   {Capo 2, Key: G}  → description
+ *   #rock #encore     → tags
+ *   [blue]            → colour (any LOCATOR_COLORS name; "grey" works too)
+ *   [3:20]            → duration override (m:ss or h:mm:ss)
+ *   [nosong]          → not counted / numbered as a song
+ *   [.classname]      → CSS class names
+ * A name that is nothing but "[Song Title]" keeps its bracket-title meaning.
+ */
+export function parseLocatorExtras(raw) {
+  let name = String(raw ?? "");
+  const out = { description: "", tags: [], color: "", durationSec: null, nosong: false, classes: [] };
+  name = name.replace(/\{([^}]*)\}/g, (_, d) => {
+    out.description = out.description ? `${out.description} · ${d.trim()}` : d.trim();
+    return " ";
+  });
+  name = name.replace(/(^|\s)#([\p{L}\p{N}_-]+)/gu, (_, pre, tag) => {
+    out.tags.push(tag);
+    return pre;
+  });
+  name = name.replace(/\s*\[([^\]]+)\]/g, (whole, inner) => {
+    const v = inner.trim().toLowerCase();
+    if (COLOR_SET.has(v) || v === "grey") { out.color = v === "grey" ? "gray" : v; return " "; }
+    if (v === "nosong") { out.nosong = true; return " "; }
+    if (/^\.[\w-]+$/.test(v)) { out.classes.push(inner.trim().slice(1)); return " "; }
+    const dur = /^(?:(\d+):)?(\d{1,3}):([0-5]\d)$/.exec(v);
+    if (dur) { out.durationSec = (Number(dur[1] || 0) * 3600) + Number(dur[2]) * 60 + Number(dur[3]); return " "; }
+    return whole; // e.g. "[Song Title]" — leave it alone
+  });
+  out.name = name.replace(/\s+/g, " ").trim();
+  // "[blue]" alone etc. would leave nothing — then it was really a title.
+  if (!out.name) return { ...out, name: String(raw ?? "").trim(), color: "", nosong: false, durationSec: null, classes: [] };
+  return out;
+}
 
 import { randomUUID } from "crypto";
 
@@ -53,7 +108,7 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
       const close = body.indexOf("!!");
       const text = (close >= 0 ? body.slice(0, close) : body).replace(NAME_FLAGS, "").trim();
       if (!text) continue;
-      const entry = { id: randomUUID(), text, time, cueObject: cue, loopMode: loopModeOf(name) };
+      const entry = { id: randomUUID(), text, time, cueObject: cue, loopMode: loopModeOf(name), loopCount: loopCountOf(name) };
       if (currentSong) currentSong.noteMarkers.push(entry); else pendingNotes.push(entry);
       continue;
     }
@@ -89,13 +144,21 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
     // Section within current song
     if (name.startsWith(">")) {
       if (currentSong) {
-        const rawSectionName = name.slice(1).trim();
+        // ">> Chorus" = quick-access section (AbleSet). A third ">" would be
+        // a transition ("Intro >>> Verse"), which only appears mid-name.
+        const quick = /^>>(?!>)/.test(name);
+        const rawSectionName = name.replace(/^>>?(?!>)/, "").trim();
         const startsEnd = /\+END\b/i.test(rawSectionName);
-        const sectionName = rawSectionName.replace(NAME_FLAGS, "").trim();
+        const extras = parseLocatorExtras(rawSectionName.replace(NAME_FLAGS, ""));
         currentSong.sections.push({
           id: randomUUID(),
-          name: sectionName,
+          name: extras.name,
           loopMode: loopModeOf(rawSectionName),
+          loopCount: loopCountOf(rawSectionName),
+          pause: pauseOf(rawSectionName),
+          quick,
+          description: extras.description,
+          color: extras.color,
           skipped: /\+SKIP\b/i.test(rawSectionName),
           startsEnd,
           time,
@@ -114,7 +177,8 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
       currentSong.songEndMarkers.push({ time, cueObject: cue });
       currentSongEndMarker = time;
     }
-    const songName = cleanName(name.replace(/^\.\s*/, "").replace(NAME_FLAGS, ""));
+    const extras = parseLocatorExtras(name.replace(/^\.\s*/, "").replace(NAME_FLAGS, ""));
+    const songName = cleanName(extras.name);
     currentSong = {
       id: randomUUID(),
       name: songName,
@@ -126,6 +190,14 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
       // cue is found before the next song entry.
       startCue: { time, cueObject: cue },
       loopMode: loopModeOf(name),
+      loopCount: loopCountOf(name),
+      pause: pauseOf(name),
+      description: extras.description,
+      tags: extras.tags,
+      locatorColor: extras.color,
+      durationOverrideSec: extras.durationSec,
+      nosong: extras.nosong,
+      classes: extras.classes,
       sections: [],
       stopMarkers: [],
       songEndMarkers: [],
@@ -151,10 +223,16 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
     if (!song || song.sections.some((section) => Math.abs(section.time - time) < 0.001)) continue;
     const rawName = String(clip.name || "").trim();
     if (!rawName) continue;
+    const extras = parseLocatorExtras(rawName.replace(NAME_FLAGS, ""));
     song.sections.push({
       id: clip.id || randomUUID(),
-      name: rawName.replace(NAME_FLAGS, "").trim(),
+      name: extras.name,
       loopMode: loopModeOf(rawName),
+      loopCount: loopCountOf(rawName),
+      pause: pauseOf(rawName),
+      quick: false,
+      description: extras.description,
+      color: extras.color,
       skipped: /\+SKIP\b/i.test(rawName),
       startsEnd: /\+END\b/i.test(rawName),
       time,

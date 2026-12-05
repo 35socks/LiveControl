@@ -138,6 +138,7 @@ function applyState(newState) {
   updateSectionProgress();
   updateCountdown();
   updateLoopUI();
+  updateSetTimes();
   autoScroll();
 
   if (!wasConnected || JSON.stringify(state.setlist) !== previousSetlist) {
@@ -241,7 +242,14 @@ function updatePerformanceView() {
   const badge = document.getElementById('performance-loop');
   badge.classList.toggle('hidden', !loopingHere);
   const loopNote = loop?.noteId && song?.noteMarkers?.find((n) => n.id === loop.noteId);
-  badge.textContent = loopingHere ? `LOOPING · ${loopNote?.text || section?.name || song?.name}` : '';
+  const passText = loop?.count ? ` · ${Math.min(loop.pass || 1, loop.count)}/${loop.count}` : '';
+  badge.textContent = loopingHere ? `LOOPING · ${loopNote?.text || section?.name || song?.name}${passText}` : '';
+  const desc = document.getElementById('performance-desc');
+  if (desc) {
+    const text = [section?.description, song?.description].filter(Boolean).join(' · ');
+    if (desc.textContent !== text) desc.textContent = text;
+    desc.classList.toggle('hidden', !text);
+  }
   const progress = document.getElementById('performance-progress-fill');
   const duration = songDuration(song);
   const end = section && (song.sections[state.activeSectionIndex + 1]?.time ?? (duration == null ? null : song.time + duration));
@@ -319,6 +327,11 @@ function updateCountdown() {
 }
 
 /* ── Shared loop indicator ────────────────────────────────────────────────── */
+// "LOOP", or "LOOP 2/4" for a +LOOP:4 marker on its second pass.
+function loopLabel(loop) {
+  return loop?.count ? `LOOP ${Math.min(loop.pass || 1, loop.count)}/${loop.count}` : 'LOOP';
+}
+
 function updateLoopUI() {
   const loop = state.loop?.active ? state.loop : null;
   const button = document.getElementById('btn-loop');
@@ -337,7 +350,7 @@ function updateLoopUI() {
     noteRow.classList.add('looping-section');
     const badge = document.createElement('span');
     badge.className = 'loop-indicator';
-    badge.textContent = 'LOOP';
+    badge.textContent = loopLabel(loop);
     noteRow.querySelector('.note-item-text')?.after(badge);
   } else if (loop.sectionId) {
     const section = songItem?.querySelector(`.section-item[data-section-id="${CSS.escape(loop.sectionId)}"]`);
@@ -345,14 +358,14 @@ function updateLoopUI() {
       section.classList.add('looping-section');
       const badge = document.createElement('span');
       badge.className = 'loop-indicator';
-      badge.textContent = 'LOOP';
+      badge.textContent = loopLabel(loop);
       section.querySelector('.section-name')?.after(badge);
     }
   } else if (songItem) {
     songItem.classList.add('looping-song');
     const badge = document.createElement('span');
     badge.className = 'loop-indicator';
-    badge.textContent = 'LOOP';
+    badge.textContent = loopLabel(loop);
     songItem.querySelector('.song-name')?.after(badge);
   }
 }
@@ -474,12 +487,30 @@ function autoLoopMark(item) {
     : '';
 }
 
+// +PAUSE: playback pauses when it reaches this marker.
+function pauseMark(item) {
+  return item?.pause
+    ? ' <i class="fa-solid fa-pause pause-mark" title="Playback pauses here (+PAUSE)" aria-label="Pauses here"></i>'
+    : '';
+}
+
+// +LOOP:N — how many times it plays.
+function loopCountMark(item) {
+  return item?.loopMode && item.loopCount > 1 ? `<span class="loop-count-mark" title="Plays ${item.loopCount}×">×${item.loopCount}</span>` : '';
+}
+
+// The 18 AbleSet locator colours ([blue] in a locator), Tailwind 500 shades.
 const COLORS = {
   '':     { bg: '#333' },
   red:    { bg: '#ef4444' }, orange: { bg: '#f97316' },
-  yellow: { bg: '#eab308' }, green:  { bg: '#22c55e' },
-  teal:   { bg: '#14b8a6' }, blue:   { bg: '#3b82f6' },
-  purple: { bg: '#a855f7' }, pink:   { bg: '#ec4899' },
+  amber:  { bg: '#f59e0b' }, yellow: { bg: '#eab308' },
+  lime:   { bg: '#84cc16' }, green:  { bg: '#22c55e' },
+  emerald:{ bg: '#10b981' }, teal:   { bg: '#14b8a6' },
+  cyan:   { bg: '#06b6d4' }, sky:    { bg: '#0ea5e9' },
+  blue:   { bg: '#3b82f6' }, indigo: { bg: '#6366f1' },
+  violet: { bg: '#8b5cf6' }, purple: { bg: '#a855f7' },
+  fuchsia:{ bg: '#d946ef' }, pink:   { bg: '#ec4899' },
+  rose:   { bg: '#f43f5e' }, gray:   { bg: '#6b7280' },
 };
 
 function formatTime(secs) {
@@ -503,11 +534,46 @@ function esc(str) {
 }
 
 function totalDuration(setlist) {
-  return setlist.filter(s => !s.excluded && songDuration(s)).reduce((sum, s) => sum + songDuration(s), 0);
+  return setlist.filter(s => !s.excluded && listedDuration(s)).reduce((sum, s) => sum + listedDuration(s), 0);
 }
 
 function songDuration(song) {
   return song?.displayDuration ?? song?.duration ?? null;
+}
+
+// The length shown in the list / used for set totals: a "[3:20]" from the
+// locator if there is one. Progress bars keep using songDuration().
+function listedDuration(song) {
+  return song?.durationOverride ?? songDuration(song);
+}
+
+// Setlist header: total · time left · estimated finish (wall clock).
+// "Left" = rest of the playing song + every included song after it.
+function updateSetTimes() {
+  const el = document.getElementById('setlist-duration');
+  if (!el) return;
+  const total = totalDuration(state.setlist);
+  if (!total) { if (el.textContent) el.textContent = ''; return; }
+  const visible = state.setlist.filter((s) => !s.excluded);
+  const active = state.setlist[state.activeSongIndex];
+  let left = total;
+  const at = active ? visible.indexOf(active) : -1;
+  if (at >= 0) {
+    const real = songDuration(active);
+    const shown = listedDuration(active) ?? 0;
+    const elapsed = Math.max(0, state.currentTime - active.time);
+    const restOfSong = real ? Math.max(0, shown * (1 - elapsed / real)) : shown;
+    left = restOfSong + visible.slice(at + 1).reduce((sum, s) => sum + (listedDuration(s) || 0), 0);
+  }
+  const parts = [formatTimecode(total)];
+  if (at >= 0) {
+    const ends = new Date(Date.now() + left * 1000);
+    parts.push(`${formatTimecode(left)} left`);
+    parts.push(`ends ~${ends.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`);
+  }
+  const text = parts.join(' · ');
+  if (el.textContent !== text) el.textContent = text;
+  el.title = 'Set length · time left from the playhead · estimated finish if played straight through';
 }
 
 function showToast(message, kind = 'error') {
@@ -544,15 +610,73 @@ async function api(method, path, body) {
   }
 }
 
+/* ── Reordering helpers ──────────────────────────────────────────────────── */
+// Moves work on the whole setlist (including skipped songs) by stable IDs.
+function sendOrder(order) { return api('POST', '/api/setlist/reorder', { order }); }
+
+// Move a song one place up/down among the songs that are in the set.
+function nudgeSong(songId, dir) {
+  const inSet = state.setlist.filter((s) => !s.excluded);
+  const i = inSet.findIndex((s) => s.id === songId);
+  const other = inSet[i + dir];
+  if (i < 0 || !other) return;
+  const order = state.setlist.map((s) => s.id);
+  const from = order.indexOf(songId);
+  order.splice(from, 1);
+  const to = order.indexOf(other.id) + (dir > 0 ? 1 : 0);
+  order.splice(to, 0, songId);
+  sendOrder(order);
+}
+
+// "Play next": straight after the song that's playing now.
+function playSongNext(songId) {
+  const current = state.setlist[state.activeSongIndex];
+  if (!current || current.id === songId) { showToast('Start a song first — this moves a song to right after it', 'info'); return; }
+  const order = state.setlist.map((s) => s.id).filter((id) => id !== songId);
+  order.splice(order.indexOf(current.id) + 1, 0, songId);
+  sendOrder(order).then((r) => { if (r?.ok) showToast('Plays next', 'info'); });
+}
+
+// Does the set reach `song` by jumping (it isn't the arrangement's next song
+// after the previous song in the set)?
+// While dragging near the top/bottom edge of the list, scroll it.
+let _dragScrollRaf = null, _dragScrollY = null;
+function dragAutoScroll(clientY) {
+  _dragScrollY = clientY;
+  const list0 = document.getElementById('setlist');
+  if (clientY == null) { cancelAnimationFrame(_dragScrollRaf); _dragScrollRaf = null; list0.style.scrollBehavior = ''; return; }
+  list0.style.scrollBehavior = 'auto';
+  if (_dragScrollRaf) return;
+  const list = document.getElementById('setlist');
+  const step = () => {
+    if (_dragScrollY == null) { _dragScrollRaf = null; return; }
+    const r = list.getBoundingClientRect();
+    const edge = 70;
+    let v = 0;
+    if (_dragScrollY < r.top + edge) v = -Math.ceil((r.top + edge - _dragScrollY) / 5);
+    else if (_dragScrollY > r.bottom - edge) v = Math.ceil((_dragScrollY - (r.bottom - edge)) / 5);
+    if (v) list.scrollTop += v;
+    _dragScrollRaf = requestAnimationFrame(step);
+  };
+  _dragScrollRaf = requestAnimationFrame(step);
+}
+
+function reachedByJump(prev, song) {
+  if (!prev) return false;
+  const next = [...state.setlist].sort((a, b) => a.time - b.time).find((s) => s.time > prev.time);
+  return next?.id !== song.id;
+}
+
 /* ── Setlist rendering ───────────────────────────────────────────────────── */
+let notInSetOpen = false;
 function renderSetlist() {
   const container  = document.getElementById('setlist');
-  const durationEl = document.getElementById('setlist-duration');
   const visible    = state.setlist.filter(s => !s.excluded);
 
-  durationEl.textContent = totalDuration(state.setlist) > 0 ? formatTime(totalDuration(state.setlist)) : '';
+  updateSetTimes();
 
-  if (!visible.length) {
+  const skipped = state.setlist.filter((s) => s.excluded);
+  if (!visible.length && !skipped.length) {
     container.innerHTML = `
       <div class="setlist-empty">
         <div class="setlist-empty-title">No songs found</div>
@@ -562,7 +686,9 @@ function renderSetlist() {
   }
 
   container.innerHTML = '';
-  visible.forEach((song, visibleIdx) => {
+  let songNumber = 0; // [nosong] items (interludes…) aren't numbered
+  visible.forEach((song) => {
+    const numberLabel = song.nosong ? '·' : String(++songNumber);
     const realIdx  = state.setlist.indexOf(song);
     const isActive = realIdx === state.activeSongIndex && !activeGapNote();
     const isExpanded = expandedSongId === song.id;
@@ -573,6 +699,9 @@ function renderSetlist() {
     const hasSections = song.sections.length > 0;
     const isCollapsed = hasSections && collapsedSongs.has(songKey(song));
     item.className = `song-item${isActive ? ' active' : ''}${isExpanded ? ' expanded' : ''}${isCollapsed ? ' collapsed' : ''}${song.excluded ? ' excluded' : ''}${isQueuedSong ? ' queued-song' : ''}`;
+    if (song.nosong) item.classList.add('nosong');
+    // [.classname] in a locator → class on the song (for custom styles).
+    for (const cls of song.classes || []) if (/^[\w-]+$/.test(cls)) item.classList.add(cls);
     item.dataset.songId  = song.id;
     item.dataset.realIdx = realIdx;
 
@@ -590,8 +719,8 @@ function renderSetlist() {
           <div class="section-item${isActiveSection ? ' active-section' : ''}${wasPlayed ? ' played-section' : ''}${sec.skipped ? ' skipped-section' : ''}${state.pendingJump?.sectionId === sec.id ? ' queued-section' : ''}"
                data-section-id="${sec.id}" data-song-id="${song.id}"${sec.skipped ? ' title="Skipped in the normal set flow; click to jump here"' : ''}>
             <div class="section-progress-bar"><div class="section-progress-fill"></div></div>
-            <div class="section-dot"></div>
-            <div class="section-name">${esc(sec.name)}${autoLoopMark(sec)}</div>
+            <div class="section-dot"${COLORS[sec.color] && sec.color ? ` style="background:${COLORS[sec.color].bg}"` : ''}></div>
+            <div class="section-name">${sec.quick ? '<i class="fa-solid fa-bolt quick-mark" title="Quick section (>>)" aria-label="Quick section"></i> ' : ''}${esc(sec.name)}${autoLoopMark(sec)}${loopCountMark(sec)}${pauseMark(sec)}${sec.description ? ` <span class="section-desc">${esc(sec.description)}</span>` : ''}</div>
             <div class="section-time">${formatTime(sectionDuration)}</div>
           </div>`;
       });
@@ -610,6 +739,9 @@ function renderSetlist() {
 
     const notesPreview = song.notes
       ? `<div class="song-notes-preview">${esc(song.notes)}</div>` : '';
+    // {description} and #tags from the locator.
+    const metaHtml = song.description || song.tags?.length
+      ? `<div class="song-meta">${song.description ? `<span class="song-desc">${esc(song.description)}</span>` : ''}${(song.tags || []).map((t) => `<span class="song-tag">#${esc(t)}</span>`).join('')}</div>` : '';
 
     const actionsHtml = isExpanded ? `
       <div class="song-actions">
@@ -621,6 +753,9 @@ function renderSetlist() {
           <svg viewBox="0 0 24 24"><path d="M12 3c-4.97 0-9 4.03-9 9s4.03 9 9 9c.83 0 1.5-.67 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c2.76 0 5-2.24 5-5 0-4.42-4.03-8-9-8zm-5.5 9c-.83 0-1.5-.67-1.5-1.5S5.67 9 6.5 9 8 9.67 8 10.5 7.33 12 6.5 12zm3-4C8.67 8 8 7.33 8 6.5S8.67 5 9.5 5s1.5.67 1.5 1.5S10.33 8 9.5 8zm5 0c-.83 0-1.5-.67-1.5-1.5S13.67 5 14.5 5s1.5.67 1.5 1.5S15.33 8 14.5 8zm3 4c-.83 0-1.5-.67-1.5-1.5S16.67 9 17.5 9s1.5.67 1.5 1.5-.67 1.5-1.5 1.5z"/></svg>
           Color
         </button>
+        <button class="action-btn btn-up" title="Move up in the set" aria-label="Move up"><i class="fa-solid fa-arrow-up"></i></button>
+        <button class="action-btn btn-down" title="Move down in the set" aria-label="Move down"><i class="fa-solid fa-arrow-down"></i></button>
+        <button class="action-btn btn-next" title="Move straight after the song that's playing"><i class="fa-solid fa-forward"></i> Play next</button>
         <button class="action-btn btn-exclude action-btn--danger" data-song-id="${song.id}">
           <svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm5 11H7v-2h10v2z"/></svg>
           ${song.excluded ? 'Include' : 'Skip'}
@@ -640,13 +775,14 @@ function renderSetlist() {
           <svg viewBox="0 0 24 24"><path d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>
         </button>
         <div class="song-color-dot" style="background:${colorBg}"></div>
-        <div class="song-number">${visibleIdx + 1}</div>
-        <div class="song-name">${esc(song.name)}${autoLoopMark(song)}</div>
+        <div class="song-number"${song.nosong ? ' title="Not counted as a song ([nosong])"' : ''}>${numberLabel}</div>
+        <div class="song-name">${esc(song.name)}${autoLoopMark(song)}${loopCountMark(song)}${pauseMark(song)}${reachedByJump(visible[visible.indexOf(song) - 1], song) ? ' <i class="fa-solid fa-share jump-mark" title="Not next in the arrangement — LiveControl jumps here when the previous song ends" aria-label="Reached by a jump"></i>' : ''}</div>
         <div class="song-collapsed-hint">${isActive && state.activeSectionIndex >= 0 ? '› ' + esc(song.sections[state.activeSectionIndex]?.name || '') : ''}</div>
         ${introSkipHtml}
-        <div class="song-duration">${formatTime(songDuration(song))}</div>
+        <div class="song-duration"${song.durationOverride != null ? ' title="Length set in the locator"' : ''}>${formatTime(listedDuration(song))}</div>
         <svg class="song-chevron" viewBox="0 0 24 24"><path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg>
       </div>
+      ${metaHtml}
       ${notesPreview}
       ${sectionsHtml || actionsHtml ? `<div class="song-expanded">${sectionsHtml}${actionsHtml}</div>` : ''}
     `;
@@ -685,6 +821,7 @@ function renderSetlist() {
         api('POST', `/api/jump/song/${song.id}`);
       } else {
         pendingJump = song;
+        document.getElementById('modal-next').classList.remove('hidden');
         document.getElementById('modal-song-name').textContent = song.name;
         document.getElementById('jump-modal').classList.remove('hidden');
       }
@@ -712,6 +849,10 @@ function renderSetlist() {
       document.getElementById('color-modal').classList.remove('hidden');
     });
 
+    item.querySelector('.btn-up')?.addEventListener('click', (e) => { e.stopPropagation(); nudgeSong(song.id, -1); });
+    item.querySelector('.btn-down')?.addEventListener('click', (e) => { e.stopPropagation(); nudgeSong(song.id, 1); });
+    item.querySelector('.btn-next')?.addEventListener('click', (e) => { e.stopPropagation(); playSongNext(song.id); });
+
     item.querySelector('.btn-exclude')?.addEventListener('click', (e) => {
       e.stopPropagation();
       api('POST', `/api/song/${song.id}/exclude`, { excluded: !song.excluded })
@@ -730,11 +871,13 @@ function renderSetlist() {
     });
     handle.addEventListener('pointermove', (e) => {
       if (!dragSongId) return;
+      dragAutoScroll(e.clientY);
       document.querySelectorAll('.song-item.drag-over').forEach(el => el.classList.remove('drag-over'));
       const target = document.elementFromPoint(e.clientX, e.clientY)?.closest('.song-item');
       if (target && target.dataset.songId !== dragSongId) target.classList.add('drag-over');
     });
     const finishDrag = (e) => {
+      dragAutoScroll(null);
       if (!dragSongId) return;
       const sourceId = dragSongId;
       const target = document.elementFromPoint(e.clientX, e.clientY)?.closest('.song-item');
@@ -770,12 +913,54 @@ function renderSetlist() {
       row.addEventListener('click', () => {
         if (!state.isPlaying) { api('POST', `/api/jump/note/${encodeURIComponent(note.id)}`); return; }
         pendingJump = { noteId: note.id, name: note.text };
+        document.getElementById('modal-next').classList.add('hidden');
         document.getElementById('modal-song-name').textContent = note.text;
         document.getElementById('jump-modal').classList.remove('hidden');
       });
       container.appendChild(row);
     }
   });
+
+  // Songs in the Live set that aren't in this set: kept here so they can be
+  // added back (they used to vanish once skipped).
+  if (skipped.length) {
+    const box = document.createElement('div');
+    box.className = `not-in-set${notInSetOpen ? ' open' : ''}`;
+    box.innerHTML = `
+      <button class="not-in-set-head" type="button" aria-expanded="${notInSetOpen}">
+        <i class="fa-solid fa-chevron-right nis-caret" aria-hidden="true"></i>
+        <span>Not in this set</span><span class="nis-count">${skipped.length}</span>
+        <span class="nis-hint">Songs in your Live session you've skipped</span>
+      </button>
+      <div class="not-in-set-list">${skipped.map((s) => `
+        <div class="nis-row" data-song-id="${esc(s.id)}">
+          <span class="song-color-dot" style="background:${COLORS[s.color]?.bg || COLORS[''].bg}"></span>
+          <span class="nis-name">${esc(s.name)}</span>
+          <span class="nis-time">${formatTime(listedDuration(s))}</span>
+          <button class="nis-btn" type="button" data-act="end" title="Add back to the set">
+            <i class="fa-solid fa-plus" aria-hidden="true"></i> Add</button>
+          <button class="nis-btn" type="button" data-act="next" title="Add back and play it after the current song">
+            <i class="fa-solid fa-forward" aria-hidden="true"></i> Play next</button>
+        </div>`).join('')}</div>`;
+    box.querySelector('.not-in-set-head').addEventListener('click', () => {
+      notInSetOpen = !notInSetOpen;
+      box.classList.toggle('open', notInSetOpen);
+      box.querySelector('.not-in-set-head').setAttribute('aria-expanded', String(notInSetOpen));
+    });
+    box.querySelectorAll('.nis-btn').forEach((btn) => btn.addEventListener('click', async () => {
+      const id = btn.closest('.nis-row').dataset.songId;
+      const r = await api('POST', `/api/song/${id}/exclude`, { excluded: false });
+      if (!r?.ok) return;
+      if (btn.dataset.act === 'next' && state.activeSongIndex >= 0) playSongNext(id);
+      else {
+        // Added back: put it at the end of the set.
+        const order = state.setlist.map((x) => x.id).filter((x) => x !== id);
+        order.push(id);
+        sendOrder(order);
+      }
+    }));
+    container.appendChild(box);
+  }
 
   updateCollapseAllLabel();
   updateSectionProgress();
@@ -889,6 +1074,11 @@ document.getElementById('modal-confirm').addEventListener('click', () => {
   document.getElementById('jump-modal').classList.add('hidden');
   pendingJump = null;
 });
+document.getElementById('modal-next').addEventListener('click', () => {
+  if (pendingJump && !pendingJump.noteId) playSongNext(pendingJump.id);
+  document.getElementById('jump-modal').classList.add('hidden');
+  pendingJump = null;
+});
 document.getElementById('modal-cancel').addEventListener('click', () => {
   document.getElementById('jump-modal').classList.add('hidden'); pendingJump = null;
 });
@@ -971,6 +1161,12 @@ document.getElementById('settings-reload').addEventListener('click', async () =>
   setSettingsOpen(false);
   const res = await api('POST', '/api/reload');
   if (res?.ok) showToast('Setlist reloaded from Live', 'info');
+});
+document.getElementById('settings-reset-order').addEventListener('click', async () => {
+  setSettingsOpen(false);
+  if (!confirm('Put the songs back in Live\'s arrangement order? Your custom order is forgotten (skipped songs stay skipped).')) return;
+  const res = await api('POST', '/api/setlist/reset-order');
+  if (res?.ok) showToast('Order reset to Live\'s arrangement', 'info');
 });
 document.addEventListener('click', (e) => {
   if (!settingsMenu.classList.contains('hidden') && !settingsMenu.contains(e.target) && !settingsBtn.contains(e.target)) {

@@ -8,7 +8,7 @@
 }
 
 /* ── Top bar & edit bar ─────────────────────────────────────────────────── */
-.cv-bar, .cv-editbar {
+.cv-editbar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 8px 10px; border-bottom: 1px solid var(--border); background: var(--bg2);
   flex-wrap: wrap;
@@ -56,7 +56,7 @@
 .cv-menu button:hover { background: var(--bg3); }
 
 /* Full-screen / kiosk: toolbar hidden, small reveal button in the corner. */
-.cv-page.kiosk .cv-bar, .cv-page.kiosk .cv-editbar { display: none; }
+.cv-page.kiosk .lc-nav, .cv-page.kiosk .cv-editbar { display: none; }
 .cv-reveal {
   position: fixed; z-index: 20; top: calc(8px + env(safe-area-inset-top)); right: calc(8px + env(safe-area-inset-right));
   width: 34px; height: 34px; display: flex; align-items: center; justify-content: center;
@@ -257,3 +257,11 @@
 .cv-w[data-type="note"].on .cv-fit, .cv-w[data-type="note"].on .cv-w-label { color: #1a1405; }
 .cv-w[data-type="note"].upcoming { border-color: var(--yellow); }
 .cv-w[data-type="note"].upcoming .cv-fit { color: var(--yellow); }
+
+/* Mixer widget */
+.cv-mixer { position: absolute; inset: 0; display: flex; }
+.cv-w[data-type="mixer"] .cv-w-body { position: relative; padding: 0; }
+.cv-pick { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
+.cv-pick-title { font: 700 10px var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--text3); }
+.cv-custom-field { display: flex; flex-direction: column; gap: 12px; }
+.cv-custom-field label:not(.inline) { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text2); }

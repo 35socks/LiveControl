@@ -314,3 +314,185 @@ test("monitor mixer: only +RETURN sends, Live readout, changes and live sync", a
   assert.equal(sends.loopCues[1].listeners.length, 0, "guide listeners removed too");
   assert.ok(mixerEvents.some((e) => e.type === "reset"));
 });
+
+test("performer controls: only +CONTROL devices, filtered params, clamped + rounded, live sync", async () => {
+  const events = [];
+  const bridge = new AbletonBridge(() => {}, () => {}, (e) => events.push(e));
+  bridge.connected = true;
+  const mkParam = (id, name, value, { min = 0, max = 1, quantized = false, items = [] } = {}) => {
+    const p = { raw: { id, name, value, is_quantized: quantized }, value, listeners: [],
+      get: async (k) => ({ min, max, value_items: items, value: p.value }[k]),
+      set: async (k, v) => { p.value = v; },
+      sendCommand: async (n, [v]) => `${v}`,
+      addListener: async (k, fn) => { p.listeners.push(fn); return () => {}; } };
+    return p;
+  };
+  const gain = mkParam("p1", "Gain", 0.5, { min: -1, max: 1 });
+  const mute = mkParam("p2", "Mute", 0, { quantized: true, items: ["Off", "On"] });
+  const width = mkParam("p3", "Stereo Width", 1);
+  const utility = { raw: { id: "d1", name: "Click Gain +CONTROL[Gain, Mute]", class_name: "StereoGain" }, get: async () => [width, gain, mute] };
+  const plain = { raw: { id: "d2", name: "FOH Comp", class_name: "Compressor" }, get: async () => [mkParam("p9", "Ratio", 2)] };
+  const click = { raw: { id: "t1", name: "Click +GUIDE", color: 1 },
+    get: async (k) => (k === "devices" ? [utility, plain] : { get: async () => [] }) };
+  bridge.ableton = { song: { get: async (k) => (k === "return_tracks" ? [] : [click]) } };
+
+  const mixer = await bridge.getMixer();
+  assert.equal(mixer.controls.length, 1, "only the +CONTROL device");
+  const c = mixer.controls[0];
+  assert.equal(c.device, "Click Gain");
+  assert.equal(c.track, "Click");
+  assert.deepEqual(c.params.map((p) => p.name), ["Gain", "Mute"], "filtered, in the listed order");
+  assert.deepEqual(c.params[1].items, ["Off", "On"]);
+
+  assert.equal(await bridge.setControlParam("p1", 5), 1, "clamped");
+  assert.equal(gain.value, 1);
+  assert.equal(await bridge.setControlParam("p2", 0.7), 1, "quantized → rounded");
+  await assert.rejects(bridge.setControlParam("p3", 0), /CONTROL/, "unlisted param refused");
+  await assert.rejects(bridge.setControlParam("p9", 4), /CONTROL/, "other devices refused");
+
+  gain.listeners.forEach((fn) => fn(-0.5));
+  await sleep(10);
+  assert.ok(events.some((e) => e.type === "param" && e.key === "p1" && e.value === -0.5));
+});
+
+// Songs back to back in the arrangement (no SONG END), as in a "whole
+// catalogue in one session" set.
+const CATALOGUE = [[0, "Song A"], [10, "Song B"], [20, "Song C"], [30, "Song D"]];
+
+test("set order: a song that runs into its arrangement neighbour jumps to the next song of the SET", async () => {
+  const { bridge, live } = makeBridge(CATALOGUE);
+  const [a, b, c, d] = bridge.setlist;
+  bridge.reorderSetlist([a.id, c.id, b.id, d.id]);
+  await play(bridge, live, 8, 350);
+  assert.ok(live.calls.some((x) => x[0] === "set" && x[1] === "current_song_time" && x[2] >= 20 && x[2] < 21), "jumped to Song C at A's end");
+  assert.ok(!live.calls.some((x) => x[0] === "stop"));
+});
+
+test("set order: skipped arrangement neighbour is jumped over", async () => {
+  const { bridge, live } = makeBridge(CATALOGUE);
+  bridge.setlist[1].excluded = true; // Song B
+  await play(bridge, live, 8, 350);
+  assert.ok(live.calls.some((x) => x[0] === "set" && x[1] === "current_song_time" && x[2] >= 20 && x[2] < 21), "Song C, not B");
+});
+
+test("set order: after the last song of the set, playback stops instead of playing unused songs", async () => {
+  const { bridge, live } = makeBridge(CATALOGUE);
+  bridge.setlist[2].excluded = true; // Song C
+  bridge.setlist[3].excluded = true; // Song D
+  await play(bridge, live, 18, 350);  // end of Song B, the last one in the set
+  assert.equal(live.calls.filter((x) => x[0] === "stop").length, 1);
+});
+
+test("set order: arrangement order = set order → nothing extra happens", async () => {
+  const { bridge, live } = makeBridge(CATALOGUE);
+  await play(bridge, live, 8, 350);
+  assert.ok(!live.calls.some((x) => x[0] === "stop" || (x[0] === "set" && x[1] === "current_song_time")), "plays straight on");
+});
+
+// Reordered sets whose songs end with SONG END / STOP markers.
+const jumpedTo = (live, name) => live.calls.some((c) => c[0] === "cue.jump" && c[1] === name);
+
+test("reordered + SONG END: each song end goes to the next song of the SET", async () => {
+  const { bridge, live } = makeBridge(SET);
+  const [a, b, c] = bridge.setlist;
+  bridge.reorderSetlist([b.id, a.id, c.id]);
+  await play(bridge, live, 17, 300);                // end of B (first in set)
+  assert.ok(jumpedTo(live, "Song A"), "B → A");
+  live.calls.length = 0;
+  await play(bridge, live, 7, 300);                 // end of A
+  assert.ok(jumpedTo(live, "Song C"), "A → C");
+  assert.ok(!jumpedTo(live, "Song B"), "not back to B");
+  assert.ok(!live.calls.some((x) => x[0] === "stop"));
+});
+
+test("reordered + SONG END: the arrangement-last song can lead into an earlier one", async () => {
+  const { bridge, live } = makeBridge([...SET, [28, "SONG END"]]);
+  const [a, b, c] = bridge.setlist;
+  bridge.reorderSetlist([c.id, a.id, b.id]);
+  await play(bridge, live, 27, 300);                // end of C
+  assert.ok(jumpedTo(live, "Song A"), "C → A");
+});
+
+test("reordered + SONG END: skipped songs are jumped over", async () => {
+  const { bridge, live } = makeBridge(SET);
+  const [a, b, c] = bridge.setlist;
+  bridge.reorderSetlist([c.id, a.id, b.id]);
+  b.excluded = true;
+  await play(bridge, live, 7, 300);                 // end of A; B is skipped, nothing after
+  assert.ok(!jumpedTo(live, "Song B"), "skipped song not played");
+  assert.equal(live.calls.filter((x) => x[0] === "stop").length, 1, "set is over → stop");
+});
+
+test("reordered + SONG END: the last song of the set stops instead of playing on into unused songs", async () => {
+  const { bridge, live } = makeBridge(SET);
+  const [a, b, c] = bridge.setlist;
+  bridge.reorderSetlist([b.id, c.id, a.id]);
+  await play(bridge, live, 7, 300);                 // end of A, last in the set
+  assert.equal(live.calls.filter((x) => x[0] === "stop").length, 1, "stops once");
+  assert.ok(!jumpedTo(live, "Song B"), "doesn't carry on into B");
+});
+
+test("reordered + STOP: stopping cues the next song of the SET for Play", async () => {
+  const { bridge, live } = makeBridge([[0, "Song A"], [8, "STOP"], [10, "Song B"], [18, "STOP"], [20, "Song C"]]);
+  const [a, b, c] = bridge.setlist;
+  bridge.reorderSetlist([a.id, c.id, b.id]);
+  await play(bridge, live, 7, 300);
+  assert.equal(live.calls.filter((x) => x[0] === "stop").length, 1);
+  assert.equal(live.props.start_time, 20, "Song C cued, not B");
+});
+
+test("reordered + Stop After Song: stops at this song's end, cues the next song of the SET", async () => {
+  for (const defs of [SET, CATALOGUE]) {
+    const { bridge, live } = makeBridge(defs);
+    const [a, b, c] = bridge.setlist;
+    bridge.reorderSetlist([a.id, c.id, b.id, ...bridge.setlist.slice(3).map((s) => s.id)]);
+    await bridge.setStopAfterSong(true);
+    await play(bridge, live, 7, 400);
+    assert.equal(live.calls.filter((x) => x[0] === "stop").length, 1, "stops once");
+    const beforeStop = live.calls.slice(0, live.calls.findIndex((x) => x[0] === "stop"));
+    assert.ok(!beforeStop.some((x) => x[0] === "cue.jump" || (x[0] === "set" && x[1] === "current_song_time")), "no jump into another song while playing");
+    assert.equal(live.props.start_time, 20, "Song C (next in set) cued for Play");
+    assert.equal(bridge.stopAfterSong, false, "switches itself off");
+  }
+});
+
+// The real session's layout: song 1 ends with SONG END + a "TUNE DOWN" +LOOP
+// transition note; song 2 ends with a [STOP].
+const REAL = [
+  [0, "press[1]"], [2, "> Intro"], [40, "> Chorus 3"], [60, "SONG END"],
+  [61, "!! TUNE DOWN !! +LOOP"],
+  [64, "Maybe When We're Dead"], [66, "> Intro"], [100, "> Chorus 2"], [120, "[STOP]"],
+];
+
+test("real layout, arrangement order: SONG END → TUNE DOWN transition; STOP stops", async () => {
+  const { bridge, live } = makeBridge(REAL);
+  await play(bridge, live, 59, 300);
+  assert.ok(jumpedTo(live, "!! TUNE DOWN !! +LOOP") || live.calls.some((x) => x[0] === "set" && x[1] === "current_song_time" && x[2] >= 61 && x[2] < 62), "goes to TUNE DOWN");
+  assert.ok(!live.calls.some((x) => x[0] === "stop"));
+  live.calls.length = 0;
+  await play(bridge, live, 119, 300);
+  assert.equal(live.calls.filter((x) => x[0] === "stop").length, 1, "STOP stops");
+});
+
+test("real layout, reordered (Maybe → press[1]): STOP cues press[1]; press[1]'s SONG END stops the show", async () => {
+  const { bridge, live } = makeBridge(REAL);
+  const [press, maybe] = bridge.setlist;
+  bridge.reorderSetlist([maybe.id, press.id]);
+  await play(bridge, live, 119, 300);               // end of Maybe
+  assert.equal(live.calls.filter((x) => x[0] === "stop").length, 1, "STOP stops");
+  assert.equal(live.props.start_time, 0, "press[1] cued for Play");
+  live.calls.length = 0;
+  live.props.is_playing = true; bridge.state.isPlaying = true;
+  await play(bridge, live, 59, 500);                // end of press[1], last in set
+  assert.equal(live.calls.filter((x) => x[0] === "stop").length, 1, "SONG END stops");
+  assert.ok(!bridge.state.loop?.active, "doesn't get stuck in the TUNE DOWN loop");
+  assert.ok(!live.calls.some((x) => x[0] === "set" && x[1] === "current_song_time" && x[2] >= 64 && live.calls.indexOf(x) < live.calls.findIndex((y) => y[0] === "stop")), "doesn't play into Maybe again");
+});
+
+test("reset order restores the arrangement order", () => {
+  const { bridge } = makeBridge(CATALOGUE);
+  const ids = bridge.setlist.map((s) => s.id);
+  bridge.reorderSetlist([ids[3], ids[1], ids[0], ids[2]]);
+  bridge.resetOrder();
+  assert.deepEqual(bridge.setlist.map((s) => s.name), ["Song A", "Song B", "Song C", "Song D"]);
+});

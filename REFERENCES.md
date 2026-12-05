@@ -34,6 +34,8 @@ child process, showing it in a WKWebView plus a menu-bar popover with a QR code.
 - Live log for diagnosing the script: `~/Library/Preferences/Ableton/Live 12.1/Log.txt` (grep `AbletonJS`).
 - Tests: `npm test` → `node --test test/*.test.js` (only `lyrics-parser` is tested; 8 tests pass).
 
+- **Versioning (2026-12-04): v3.0.0 released.** Version lives only in `package.json` (build_app.sh reads it into Info.plist; `/api/version` → Settings footer). Keep `CHANGELOG.md` (user-facing, Keep-a-Changelog style) updated with every change. Release zip: `~/Desktop/LCDebugFeatures/LiveControl-v3.0.0.zip` = `LiveControl v3.0.0/{LiveControl.app, CHANGELOG.md, README.md, INSTALL.txt, Source/}` (Source excludes node_modules, the .app, canvases.json); made with `ditto -c -k --keepParent` from a temp folder.
+
 ## 2. File map
 
 | File | Lines | Role |

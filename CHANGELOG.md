@@ -4,6 +4,96 @@ All notable changes to LiveControl. Versions follow [Semantic Versioning](https:
 
 ---
 
+## [3.4.0] — 2026-12-04
+
+Built for sessions that hold your whole catalogue, where the set is chosen and reordered later.
+
+### ✨ New
+- **Playback follows the set order between songs too.** A song that simply runs into the next song
+  in the arrangement (no `SONG END` / `[STOP]`) now goes on to the next song *of the set*, timed to
+  land on the boundary, so reordered and skipped songs work without adding markers. After the last
+  song of the set, playback stops instead of playing on into songs that aren't in it. When set order
+  and arrangement order match, nothing changes.
+- **Not in this set**: skipped songs now appear in a fold-out list at the bottom of the setlist with
+  **Add** (to the end) and **Play next**. Before, a skipped song disappeared and couldn't be added back.
+- **Play next**: in a song's actions, in the not-in-set list, and in the "Jump to song?" dialog
+  (play it after the current song instead of jumping now).
+- **Move up / down** buttons in a song's actions, for reordering without dragging.
+- Dragging a song near the top/bottom of the list now scrolls it.
+- **Reset order to Live's arrangement** in Settings (skipped songs stay skipped).
+- A small ↪ marks songs the set reaches by jumping (not next in the arrangement).
+- `POST /api/setlist/reset-order`.
+
+### 🔧 Fixes
+- **Markers follow the set order.** `SONG END` goes to the next song *of the set* and `[STOP]` cues it
+  for Play, however the songs are ordered. A `SONG END` on the last song of the set now stops
+  playback, instead of carrying on into the next song in the arrangement — after reordering, that
+  could be a song you already played, or a `+LOOP` transition note that would loop indefinitely.
+
+### 🔧 Under the hood
+- Tests for reordered sets with `SONG END`, `[STOP]`, skipped songs and Stop After Song, including
+  one built from a real session's marker layout (52 tests).
+
+---
+
+## [3.3.0] — 2026-12-04
+
+### ✨ New
+- **Plugin controls, redesigned.** Devices named `+CONTROL` now show as cards grouped by track:
+  real knobs (drag up/down or sideways, Shift = fine, arrow keys, mouse wheel) with Live's own
+  readouts, LED switches, segmented buttons for choices (or a menu when there are many), and the
+  device's on/off as a power button (the card greys out when bypassed). New **Plugins** tab on `/mixer`.
+- **Channel view.** Tap a track name in any mixer (page or canvas widget) to open just that
+  track: a big send fader for the current in-ear mix plus every plugin control on it. Tracks with
+  plugin controls get an **FX** badge. Bottom sheet on phones, Esc / tap outside to close.
+- **Plugin controls canvas widget.** Show a whole plugin as a card, or tick 1–3 controls to get
+  them big and filling the widget (e.g. one giant Gain knob and a Mute button for the drummer).
+- **Mixer links:** `/mixer?tab=plugins`, `/mixer?mix=<return name>`, `/mixer?track=<track name>`
+  (opens that track's channel view: handy as a home-screen bookmark per performer).
+
+### 🔧 Fixes
+- Fader caps no longer cover the track name at the top of their travel; dB scale stays aligned.
+
+---
+
+## [3.2.0] — 2026-12-04
+
+### ✨ New
+- **One menu bar everywhere.** Setlist, Canvas, Mixer and Lyrics share the same bar: logo (home) and
+  title on the left, then the page links (current page lit), that page's own buttons, Comms and the
+  connection dot, in the same place on every page. On phones the page links fold into one menu.
+- **Mixer widget for canvases**: pick the in-ear mix and exactly which tracks (and performer controls)
+  it shows; vertical, horizontal or automatic faders. Saved by name, so it survives restarting Live.
+- **Performer controls**: name a device `… +CONTROL` in Live (e.g. a Utility on the click) and its
+  parameters appear in the mixer's new **Controls** tab and in canvas Mixer widgets: faders,
+  on/off switches and choice buttons, synced live. `+CONTROL[Gain, Mute]` limits the parameters.
+  New endpoint: `POST /api/mixer/param { key, value }` (refuses anything not under `+CONTROL`).
+- **Big drag-scroller** on the mixer: a large switch-style handle along the bottom (on the right in
+  the phone/rows layout) for scrolling a wide console with one thumb.
+
+### 🎨 Design
+- Glassy header with an accent hairline, segmented page switcher, tilting logo on hover.
+- Mixer: deeper fader tracks, gradient fills in the track colour, glowing colour caps, restyled mix tabs.
+- Setlist: rounded section rows, softer active-song highlight, a progress line that only glows once a
+  section has started, rounder toasts and dialogs. Pages fade in gently (off with Reduce Motion).
+
+### 🔧 Under the hood
+- The fader console is now one shared module (`public/mixer-core.js`) used by `/mixer` and canvases.
+
+---
+
+## [3.1.0] — 2026-12-04
+
+### ✨ New — more AbleSet locator notation (existing markers unchanged)
+- `{description}`, `#tags`, `[color]` (all 18 AbleSet colours, songs and sections), `[m:ss]`
+  duration override, `[nosong]`, `[.class]`, and `>>` quick sections.
+- `+PAUSE`: pauses playback when the marker is reached and cues it for Play.
+- `+LOOP:N`: loops N plays in total, then plays on; loop badges show the pass (`LOOP 2/4`).
+- Setlist header shows time left and an estimated finish time while playing.
+- Performance view shows the current song/section description.
+
+---
+
 ## [3.0.0] — 2026-12-04
 
 A major update for live shows: crew communication, an in-ear monitor mixer, custom screens,

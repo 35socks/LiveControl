@@ -5,7 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>Canvas · LiveControl</title>
+  <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css" />
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="mixer.css" />
+  <link rel="stylesheet" href="controls.css" />
   <link rel="stylesheet" href="canvas.css" />
   <link rel="stylesheet" href="comms.css" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -15,34 +18,25 @@
 <body class="cv-body">
   <div class="cv-page" id="cv-page">
 
-    <!-- Top bar -->
-    <header class="cv-bar" id="cv-bar">
-      <div class="cv-bar-group">
-        <a class="cv-btn cv-logo" href="/" title="Back to LiveControl">LC</a>
-        <select class="cv-select" id="cv-select" aria-label="Choose canvas"></select>
-        <span class="cv-conn" id="cv-conn" title="Connection"></span>
-      </div>
-      <div class="cv-bar-group">
-        <span class="cv-save" id="cv-save" aria-live="polite"></span>
-        <button class="cv-btn" id="cv-comms" type="button" data-comms-open title="Comms: quick messages to crew and band">Comms</button>
-        <button class="cv-btn" id="cv-edit" type="button" aria-pressed="false">Edit</button>
-        <div class="cv-menu-wrap">
-          <button class="cv-btn cv-icon" id="cv-menu-btn" type="button" title="Canvas options" aria-label="Canvas options" aria-expanded="false">
-            <svg viewBox="0 0 24 24"><path d="M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg>
-          </button>
-          <div class="cv-menu hidden" id="cv-menu" role="menu">
-            <button type="button" data-action="new" role="menuitem">New canvas…</button>
-            <button type="button" data-action="rename" role="menuitem">Rename…</button>
-            <button type="button" data-action="duplicate" role="menuitem">Duplicate</button>
-            <button type="button" data-action="copy-link" role="menuitem">Copy link to this canvas</button>
-            <button type="button" data-action="delete" role="menuitem" class="cv-danger">Delete…</button>
-          </div>
+    <!-- Top bar (shared LiveControl menu bar; see nav.js) -->
+    <header class="header lc-nav" data-page="canvas">
+      <select class="cv-select" id="cv-select" data-nav-title aria-label="Choose canvas"></select>
+      <span class="cv-save" id="cv-save" aria-live="polite"></span>
+      <button class="mb-item" id="cv-edit" type="button" aria-pressed="false" title="Edit this canvas" aria-label="Edit"><i class="fa-solid fa-pen-ruler mb-icon" aria-hidden="true"></i><span class="mb-label">Edit</span></button>
+      <div class="cv-menu-wrap">
+        <button class="mb-item" id="cv-menu-btn" type="button" title="Canvas options" aria-label="Canvas options" aria-expanded="false"><i class="fa-solid fa-ellipsis-vertical mb-icon" aria-hidden="true"></i></button>
+        <div class="cv-menu hidden" id="cv-menu" role="menu">
+          <button type="button" data-action="new" role="menuitem">New canvas…</button>
+          <button type="button" data-action="rename" role="menuitem">Rename…</button>
+          <button type="button" data-action="duplicate" role="menuitem">Duplicate</button>
+          <button type="button" data-action="copy-link" role="menuitem">Copy link to this canvas</button>
+          <button type="button" data-action="delete" role="menuitem" class="cv-danger">Delete…</button>
         </div>
-        <button class="cv-btn cv-icon" id="cv-full" type="button" title="Full screen (hide toolbar)" aria-label="Full screen">
-          <svg viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
-        </button>
       </div>
+      <button class="mb-item" id="cv-full" type="button" title="Full screen (hide toolbar)" aria-label="Full screen"><i class="fa-solid fa-expand mb-icon" aria-hidden="true"></i></button>
+      <div class="conn-status" data-nav-end><span class="conn-dot" id="cv-conn" title="Connection"></span></div>
     </header>
+    <script src="nav.js"></script>
 
     <!-- Edit toolbar -->
     <div class="cv-editbar hidden" id="cv-editbar">
@@ -108,6 +102,8 @@
 
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
   <script src="comms.js"></script>
+  <script src="mixer-core.js"></script>
+  <script src="controls-ui.js"></script>
   <script src="canvas.js"></script>
 </body>
 </html>
