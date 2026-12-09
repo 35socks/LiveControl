@@ -82,8 +82,10 @@ function dialog({ title, message = '', input = null, okLabel = 'OK', danger = fa
     cancel.onclick = backdrop.onclick = () => done(null);
     ok.onclick = () => done(field ? field.value : true);
     modal.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') done(null);
-      if (e.key === 'Enter') ok.click();
+      // Escape stays inside the dialog (doesn't also leave edit mode), and
+      // Enter only confirms from the text field — Enter on Cancel cancels.
+      if (e.key === 'Escape') { e.stopPropagation(); done(null); }
+      if (e.key === 'Enter' && field && e.target === field) { e.preventDefault(); ok.click(); }
     });
     (field || ok).focus();
     if (field) field.select();
@@ -120,7 +122,8 @@ function makeContext() {
   return {
     tempo, beat, seconds, setlist, visible, song, section, sectionIndex, nextSection,
     duration, songEnd, sectionEnd,
-    songNumber: vi >= 0 ? vi + 1 : null,
+    // Numbered like the setlist page: [nosong] items (interludes…) don't count.
+    songNumber: vi >= 0 && !song.nosong ? visible.slice(0, vi + 1).filter((s) => !s.nosong).length : null,
     nextSong: song ? (vi >= 0 ? visible[vi + 1] : null) || null : visible[0] || null,
     prevSong: vi > 0 ? visible[vi - 1] : null,
     sigNum: Math.min(16, Math.max(1, Math.round(state.signatureNumerator) || 4)),
@@ -365,15 +368,16 @@ const WIDGETS = {
       let key = null, activeId = undefined;
       return {
         update(c) {
-          const k = JSON.stringify(c.visible.map((s) => [s.id, s.name, s.duration, s.displayDuration]));
+          const k = JSON.stringify(c.visible.map((s) => [s.id, s.name, s.listedSec, s.durationOverride]));
           if (k !== key) {
             key = k;
             activeId = undefined;
-            list.replaceChildren(...c.visible.map((song, i) => {
+            let n = 0;
+            list.replaceChildren(...c.visible.map((song) => {
               const row = h('div', `cv-setlist-row${w.options.allowJump ? ' clickable' : ''}`);
               row.dataset.id = song.id;
-              row.append(h('span', 'cv-setlist-num', String(i + 1)), h('span', 'cv-setlist-name', song.name));
-              if (w.options.showDurations !== false) row.appendChild(h('span', 'cv-setlist-dur', formatTime(song.displayDuration ?? song.duration)));
+              row.append(h('span', 'cv-setlist-num', song.nosong ? '·' : String(++n)), h('span', 'cv-setlist-name', song.name));
+              if (w.options.showDurations !== false) row.appendChild(h('span', 'cv-setlist-dur', formatTime(song.durationOverride ?? song.listedSec ?? song.displayDuration ?? song.duration)));
               if (w.options.allowJump) row.addEventListener('click', () => { if (canAct()) jumpToSong(song, c); });
               return row;
             }));
@@ -631,16 +635,16 @@ WIDGETS.mixer = {
       onOpen: (key) => { if (!editing) window.LCControls?.openChannel(key, { returnIndex: resolved.returnIndex, locked: () => !canAct() }); },
     });
     let wasConnected = null, locked = null;
-    const start = async () => {
+    const start = async (force = false) => {
       try {
-        const m = await window.LCMixer.load();
+        const m = await window.LCMixer.load(force);
         resolved = resolveMixerChoice(m, w.options);
         inst.set(resolved);
       } catch { inst.reload(); }
     };
     return {
       update() {
-        if (state.connected !== wasConnected) { wasConnected = state.connected; if (state.connected) start(); }
+        { const c = !!(state.connected && wsOpen); if (c !== wasConnected) { const back = wasConnected === false; wasConnected = c; if (c) start(back); } } // reload after a dropout
         const l = !canAct();
         if (l !== locked) { locked = l; inst.setLocked(l); }
       },
@@ -705,10 +709,10 @@ WIDGETS.plugin = {
     let parts = [], wasConnected = null, locked = null;
     const clear = () => { parts.forEach((p) => p.destroy()); parts = []; root.replaceChildren(); };
     const opts = { locked: () => !canAct() };
-    const start = async () => {
+    const start = async (force = false) => {
       clear();
       let m;
-      try { m = await window.LCMixer.load(); }
+      try { m = await window.LCMixer.load(force); }
       catch (e) { root.appendChild(h('div', 'cv-plugin-empty', e.message)); return; }
       const c = m.controls.find((x) => deviceName(x) === w.options.device) || (!w.options.device && m.controls[0]);
       if (!c) { root.appendChild(h('div', 'cv-plugin-empty', w.options.device ? `“${w.options.device}” not found — is it still named +CONTROL?` : 'Tap Edit, then this widget, to pick a plugin')); return; }
@@ -736,7 +740,7 @@ WIDGETS.plugin = {
     };
     return {
       update() {
-        if (state.connected !== wasConnected) { wasConnected = state.connected; if (state.connected) start(); }
+        { const c = !!(state.connected && wsOpen); if (c !== wasConnected) { const back = wasConnected === false; wasConnected = c; if (c) start(back); } } // reload after a dropout
         const l = !canAct();
         if (l !== locked) { locked = l; root.classList.toggle('locked', l); }
       },
@@ -881,7 +885,7 @@ let saveTimer = null, saving = false, dirty = false, editVersion = 0;
 
 const params = new URLSearchParams(location.search);
 const page = $('cv-page');
-try { document.documentElement.setAttribute('data-theme', localStorage.getItem('lc-theme') || 'midnight'); } catch {}
+try { document.documentElement.setAttribute('data-theme', localStorage.getItem('lc-theme') || 'stage'); } catch {}
 
 function rememberCanvas(id) {
   try { localStorage.setItem('lc-canvas-id', id || ''); } catch {}
@@ -898,7 +902,16 @@ async function loadCanvases() {
 }
 
 function selectCanvas(id) {
-  if (dirty) flushSave();
+  // Save the canvas we're leaving as it is now (flushSave always saves
+  // `current`, which is about to become the other canvas).
+  if (dirty && current) {
+    clearTimeout(saveTimer);
+    const leaving = clone(current);
+    dirty = false;
+    api('PUT', `/api/canvases/${encodeURIComponent(leaving.id)}`, leaving).then((res) => {
+      if (res.ok) upsertLocal(res.canvas); else showToast(`Canvas not saved: ${res.error}`);
+    });
+  }
   const canvas = canvases.find((c) => c.id === id) || null;
   current = canvas ? clone(canvas) : null;
   selectedWidgetId = null;
@@ -1010,6 +1023,8 @@ function renderCanvas() {
   if (!current) return;
   grid.style.setProperty('--cols', current.columns);
   grid.style.setProperty('--rows', current.rows);
+  // Wide (tablet/desktop) canvases stack into one column on phones (CSS).
+  grid.classList.toggle('cv-wide', current.columns > 6);
   document.title = `${current.name} · Canvas · LiveControl`;
 
   if (editing) {
@@ -1043,7 +1058,9 @@ function renderCanvas() {
     if (def) {
       try { inst = def.create(body, live, frame); } catch (e) { console.error(e); }
     } else {
-      new Fitter(body).set(`Unknown widget “${widget.type}”`);
+      const f = new Fitter(body);
+      f.set(`Unknown widget “${widget.type}”`);
+      inst = { destroy: () => f.destroy() };
     }
     instances.push({ widget, frame, inst });
     attachEditHandlers(frame, handle, widget);
@@ -1053,6 +1070,9 @@ function renderCanvas() {
 function placeFrame(frame, w) {
   frame.style.gridColumn = `${w.x + 1} / span ${w.w}`;
   frame.style.gridRow = `${w.y + 1} / span ${w.h}`;
+  // Used by the phone stack: reading order, and a height from the row span.
+  frame.style.order = String(w.y * 100 + w.x);
+  frame.style.setProperty('--wh', String(w.h));
 }
 
 function frameLoop() {
@@ -1502,7 +1522,13 @@ function connect() {
     // Catch up on canvas edits made while this device was offline.
     if (wasClosed && booted && !dirty && !saving && await loadCanvases()) {
       const fresh = canvases.find((c) => c.id === current?.id);
-      if (fresh && fresh.updatedAt !== current.updatedAt && !drag) { current = clone(fresh); renderCanvas(); }
+      if (fresh && fresh.updatedAt !== current.updatedAt && !drag) {
+        current = clone(fresh);
+        // Same as a live remote edit: the settings panel must follow the new objects.
+        if (selectedWidgetId && !current.widgets.some((w) => w.id === selectedWidgetId)) closePanel();
+        renderCanvas();
+        if (selectedWidgetId) openPanel(selectedWidgetId);
+      }
       renderSelect();
     }
   };

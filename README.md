@@ -1,6 +1,6 @@
 # LiveControl
 
-**Version 3.4.0** · see [CHANGELOG.md](CHANGELOG.md)
+**Version 4.0.0** · see [CHANGELOG.md](CHANGELOG.md)
 
 A free, open source app to control Ableton Live from any device on your local network via a browser.
 ## Features
@@ -133,6 +133,19 @@ Open **Lyrics** in the header (or go to `http://[your-ip]:3000/lyrics` on any de
 - Line attributes at the start of a clip name: `[blue]`, `[large]`, `[left]`, `[mono]`, `[<]` / `[>]` (force a line before/after a section header the clip crosses). Use `**bold**`, `*italic*`, and `\` for a line break within one clip.
 - Not yet supported: ChordPro chords/transposition, images, `[allsongs]`.
 
+### Lyrics tagger
+
+Instead of drawing clips by hand, press **Tag** on the Lyrics page (or open `/lyrics/tag`):
+
+1. Pick the `+LYRICS` track and the song, then paste the lyrics, one line per row. **Use lines already in Ableton** starts from the clips that are already there, keeping their `[flags]`.
+2. Play the song in Live. Hold **Space** (or the on-screen button) while each line is sung and let go when it ends. Taps are recorded in beats from Live's playhead, so they stay in sync whatever the tempo or warping. Click a line to redo it (the playhead goes back two bars before it). **Undo last** and **Reset** work as you'd expect. Unfinished work is saved in the browser.
+3. **Shift all lines** by a few milliseconds if your taps were consistently late or early. Then **Write to Ableton**.
+
+Writing replaces every clip on that track that starts inside the song (from its locator to the next song's), then reloads the lyrics. **Restore previous lines** puts back what was replaced (press it again to redo). This is kept until LiveControl restarts.
+
+- On **Live 12.1 and older**, clips are written through a temporary clip in the track's Session view, so the lyrics track needs **one empty clip slot**. On Live 12.2+, clips are created directly in the arrangement.
+- The lyrics track must be a MIDI track.
+
 Tests: `npm test`.
 
 ---
@@ -157,6 +170,7 @@ Open **Mixer** in the menu bar (or `http://[your-ip]:3000/mixer`). It controls *
 - In Ableton, add `+RETURN` to each in-ear return track's name, e.g. `Drums Return +RETURN` (shown as *Drums Return*). Other returns (reverbs, FOH buses) are ignored. Then **Settings → Reload setlist from Live**.
 - Pick whose mix at the top (remembered per device). Each track gets a fader with Live's own dB readout; all guide tracks (`+GUIDE`, `+LOOPGUIDE`, `+JUMPGUIDE`) share one **Guide** fader.
 - Faders move from where you grab them — a stray tap never jumps a level (Shift = fine adjust; arrow keys work). **Lock** freezes the faders on that device. Changes made in Live or on other devices appear live.
+- **Level meters**: the slim green→red bar beside each fader (under it on phones) shows the track's output level in Live. A guide strip shows its loudest guide track. Live is only asked for levels while a mixer is open somewhere: about 10 times a second while playing, rarely while stopped, and one round of requests at a time so it never piles traffic onto the connection used for jumps.
 - Tablet/desktop: console of vertical strips. Phone: one horizontal fader per row.
 - **Big scroller**: when strips don't fit, a chunky drag handle appears along the bottom (on the right on phones). Drag it, or tap the track to jump there.
 - **Channel view**: tap a track's name (tracks with plugin controls show **FX**) to open just that track: a big send fader plus its plugin controls. Links: `/mixer?track=CLICKS` opens it directly, `/mixer?mix=A-IEM`, `/mixer?tab=plugins`.
@@ -201,6 +215,9 @@ All endpoints return `{ ok: true, ... }` or `{ ok: false, error: "..." }`.
 | POST | `/api/jump/time` | `{ beat: 32 }` | Move the playhead to a beat position (used by lyrics taps) |
 | POST | `/api/loop` | `{ songId, sectionId }` or `{ active: false }` | Enable or clear the shared loop |
 | POST | `/api/setlist/reorder` | `{ order: [id, ...] }` | Reorder songs |
+| GET | `/api/lyrics/lines?track=&song=` | — | Lines on a lyrics track inside a song (raw clip names) and the song's beat range. `track` is the lyrics-payload track id, `song` the song's `orderKey` |
+| POST | `/api/lyrics/write` | `{ track, song, lines: [{ text, start, end }] }` | Replace that song's lyric clips (beats) |
+| POST | `/api/lyrics/restore` | — | Put back the clips the last write replaced |
 
 ### Canvases
 | Method | Path | Body | Description |

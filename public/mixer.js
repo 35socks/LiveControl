@@ -14,7 +14,7 @@
     get(key, fallback) { try { const v = localStorage.getItem('lc-mixer-' + key); return v === null ? fallback : v; } catch { return fallback; } },
     set(key, value) { try { localStorage.setItem('lc-mixer-' + key, value); } catch {} },
   };
-  try { document.documentElement.setAttribute('data-theme', localStorage.getItem('lc-theme') || 'midnight'); } catch {}
+  try { document.documentElement.setAttribute('data-theme', localStorage.getItem('lc-theme') || 'stage'); } catch {}
 
   const $ = (id) => document.getElementById(id);
   const { esc, liveColor } = window.LCMixer;
@@ -49,9 +49,9 @@
     if (html) { head.hidden = true; devices.classList.add('hidden'); }
   }
 
-  async function load() {
+  async function load(force = false) {
     let mixer;
-    try { mixer = await window.LCMixer.load(); }
+    try { mixer = await window.LCMixer.load(force); }
     catch (e) { showMessage(`<h2>Mixer unavailable</h2>${esc(e.message)}`); return; }
     render(mixer);
   }
@@ -138,7 +138,9 @@
         const was = liveConnected;
         liveConnected = !!msg.payload.connected;
         window.LCNav?.setConnected(liveConnected);
-        if (liveConnected && !was) load();
+        // Fresh values after Live (or this socket) comes back: changes made
+        // while we were away were never received.
+        if (liveConnected && !was) load(true);
         if (!liveConnected) showMessage('<h2>Waiting for Ableton Live…</h2>The mixer appears once Live is connected.');
       } else if (msg.type === 'mixer') {
         window.LCMixer.dispatch(msg.payload);
@@ -146,6 +148,7 @@
       }
     };
     ws.onclose = () => {
+      liveConnected = false; // so the reconnect reloads the mixer
       window.LCNav?.setConnected(false);
       setTimeout(connect, delay);
       delay = Math.min(delay * 2, 10000);

@@ -14,6 +14,16 @@
  */
 (() => {
   'use strict';
+  // Theme: "stage" is the default since 4.0. Devices that were on the old
+  // default are moved over once; a theme picked after that is respected.
+  try {
+    if (localStorage.getItem('lc-theme-v') !== '4') {
+      localStorage.setItem('lc-theme', 'stage');
+      localStorage.setItem('lc-theme-v', '4');
+    }
+    document.documentElement.setAttribute('data-theme', localStorage.getItem('lc-theme') || 'stage');
+  } catch {}
+
   const PAGES = [
     { id: 'setlist', href: '/',       icon: 'fa-list-ol',           label: 'Setlist' },
     { id: 'canvas',  href: '/canvas', icon: 'fa-table-cells-large', label: 'Canvas' },
@@ -60,7 +70,7 @@
   pagesToggle.setAttribute('aria-haspopup', 'true');
   pagesToggle.setAttribute('aria-expanded', 'false');
   pagesToggle.setAttribute('aria-label', 'Pages');
-  pagesToggle.innerHTML = `<i class="fa-solid ${current?.icon || 'fa-bars'} mb-icon" aria-hidden="true"></i><i class="fa-solid fa-chevron-down lc-caret" aria-hidden="true"></i>`;
+  pagesToggle.innerHTML = '<i class="fa-solid fa-bars mb-icon" aria-hidden="true"></i>';
   const pages = document.createElement('nav');
   pages.className = 'menubar lc-pages';
   pages.setAttribute('aria-label', 'Pages');
@@ -74,6 +84,14 @@
     a.innerHTML = `<i class="fa-solid ${p.icon} mb-icon" aria-hidden="true"></i><span class="mb-label">${p.label}</span>`;
     pages.appendChild(a);
   }
+  // Phones: Comms lives in this menu too (the bar button is hidden there).
+  const commsItem = document.createElement('button');
+  commsItem.type = 'button';
+  commsItem.className = 'mb-item lc-page lc-page-comms';
+  commsItem.setAttribute('data-comms-open', '');
+  commsItem.innerHTML = '<i class="fa-solid fa-comment-dots mb-icon" aria-hidden="true"></i><span class="mb-label">Comms</span>';
+  pages.appendChild(commsItem);
+  pages.addEventListener('click', () => { pagesWrap.classList.remove('open'); pagesToggle.setAttribute('aria-expanded', 'false'); });
   pagesWrap.append(pagesToggle, pages);
   pagesToggle.addEventListener('click', (e) => {
     e.stopPropagation();

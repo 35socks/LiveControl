@@ -9,9 +9,6 @@
   <link rel="stylesheet" href="style.css" />
   <link rel="stylesheet" href="lyrics.css" />
   <link rel="stylesheet" href="comms.css" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet" />
 </head>
 <body class="lyrics-body">
   <div class="lyrics-page" id="lyrics-page">
@@ -29,6 +26,9 @@
           <input id="size-range" type="range" min="60" max="220" step="5" value="100" />
         </div>
       </div>
+      <a class="mb-item" id="tag-link" href="/lyrics/tag" title="Lyrics tagger: hold Space while Live plays to create lyric clips" aria-label="Lyrics tagger">
+        <i class="fa-solid fa-tags mb-icon" aria-hidden="true"></i><span class="mb-label">Tag</span>
+      </a>
       <button class="mb-item" id="lock-btn" type="button" title="Lock: ignore taps on lyrics" aria-pressed="false" aria-label="Lock taps">
         <i class="fa-solid fa-lock-open mb-icon i-unlocked" aria-hidden="true"></i><i class="fa-solid fa-lock mb-icon i-locked hidden" aria-hidden="true"></i><span class="mb-label">Lock</span>
       </button>

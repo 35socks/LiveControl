@@ -119,3 +119,18 @@
 .lyrics-inner { padding-top: 28px; }
 .lyrics-pop { left: auto; right: 0; top: 42px; z-index: 60; box-shadow: 0 14px 34px rgba(0,0,0,.5); }
 #lock-btn[aria-pressed="true"], #lock-btn[aria-pressed="true"] .mb-icon { color: var(--yellow); }
+
+/* ══ 4.0 — Stage design ═══════════════════════════════════════════════════════
+   Section names as pills, bold white lines, the system font. */
+.ly-line { font-weight: 700; letter-spacing: -.01em; }
+.ly-text { font-weight: 700; }
+.ly-section:not(.ly-song-title) {
+  width: fit-content; max-width: 90%; margin: 1.1em auto .45em; padding: .35em 1em;
+  border-radius: 999px; background: color-mix(in srgb, #6366f1 30%, var(--bg3));
+  color: color-mix(in srgb, #fff 80%, var(--text2)); font: 600 calc(var(--scale) * clamp(15px, 1.9vw, 24px)) var(--font-sans);
+  letter-spacing: 0; text-transform: none; transition: background-color .3s, color .3s;
+}
+.lyrics-page.left-page .ly-section:not(.ly-song-title) { margin-left: 0; }
+.ly-section.current:not(.ly-song-title) { background: color-mix(in srgb, #6366f1 55%, var(--bg3)); color: #fff; }
+.ly-song-title { font-weight: 700; letter-spacing: -.02em; color: var(--text); }
+.lyrics-pop { background: var(--bg3); border-radius: 14px; }

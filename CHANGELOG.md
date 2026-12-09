@@ -4,6 +4,95 @@ All notable changes to LiveControl. Versions follow [Semantic Versioning](https:
 
 ---
 
+## [4.0.0] — 2026-12-05
+
+A new look modelled on AbleSet, a full bug audit, per-song tempo for song lengths, the Lyrics tagger and mixer level meters.
+
+### 🎨 New look ("Stage" theme, now the default)
+- **Setlist:** flat full-width rows. The playing song and section fill with the song's colour (green if it
+  has none), with the progress sweep inside the row. Song colours show as a strip on the left edge,
+  the collapse chevron has its own cell, and section names line up under song titles. Skipped / `+END`
+  sections are hatched.
+- **Menu bar:** plain text page links with the current page lit, full-height actions.
+- **Transport:** equal cells, position + BPM on the left; Play and Loop turn green while active.
+- **Performance view:** big title in the song's colour, info chips (BPM, signature, time left,
+  section → next section, loop), a progress bar split into the song's sections, and
+  "Next: <song> · N songs (time) left".
+- **Mixer:** colour-blocked channel strips with round white knobs and a coloured value band.
+- **Lyrics:** section names as pills, bolder lines.
+- **Settings, dialogs, toggles:** iOS-style green switches, rounded popovers and buttons.
+- **System fonts everywhere** instead of Google-hosted Space Mono / DM Sans: crisper, and no internet
+  needed at a gig. Numbers use tabular figures.
+- **Mac app:** the window and menu-bar popover are always dark. The popover has a big status icon,
+  the QR code, an address panel and an "Open LiveControl" button.
+- The old look is still available as **Midnight** (Settings → Theme), next to Crimson, Tape and Mono.
+  Devices switch to Stage once; a theme picked after that is kept.
+
+### 🎚 Song lengths in sets with tempo changes
+- Each song's length is shown at its own tempo, not whatever tempo is playing right now (before, a
+  178 BPM song showed 4:21 instead of 2:58 while a 121 BPM song played). LiveControl reads a song's
+  tempo when it's first reached, then measures its real length while it plays (tempo automation
+  included) and remembers it. Set totals and "ends ~" use the same lengths.
+- The setlist no longer redraws itself on every tempo change.
+
+### 💬 Comms and 🎛 Mixer redesign
+- Comms now uses the app's look: flat header, From/To rows, solid colour tiles, a solid red SHOW STOP,
+  transport-style tabs, and solid notification cards (urgent ones in red) without stripes or glow.
+- Mixer: the level meter is now inside the fader slot (it lights up with the track's level) instead
+  of a second bar beside it; the knob shows the send level. The knob no longer overlaps the value.
+
+### 📱 Phones
+- One ☰ menu at the right edge holds the pages and Comms (with a red dot for unread messages); no logo,
+  so the title has room. Setlist rows are taller with no drag handles (reorder from a song's actions),
+  the setlist header stays on one line, the mixer's side scroller is slimmer, Comms cards are compact.
+- Canvases designed for a tablet (more than 6 columns) stack into one scrolling column on phones.
+
+### 🔧 Fixes (code audit)
+- Song/section/note ids are now stable across reloads, so a queued jump, a loop, an open notes/colour
+  dialog or a phone's expanded song keep working after anyone presses Reload (or a lyrics write reloads).
+- Setlist loads run one at a time (overlapping reloads duplicated lyric and guide tracks), and a failed
+  reload keeps the last good setlist instead of emptying it mid-show.
+- A loop on a song's last section is no longer broken by the set-order jump to the next song.
+- When Live refuses its loop brackets, `+LOOP` markers now loop via the software fallback.
+- Reordering while stopped no longer highlights the wrong song.
+- A notes/colour save made while a reload was running could be lost; fixed in storage.
+- Security: writes must come from LiveControl's own pages (JSON + matching Origin) and unknown host
+  names are refused, so a web page open on a crew phone can't stop the show. WebSocket messages are
+  capped at 8 KB, dead clients are dropped, slow clients skip frames.
+- Input checks: setlist name, notes (≤ 4000 chars) and colours must be the right type; canvas ids must be
+  short and URL-safe; oversized bodies get 413; user errors come back as 400 instead of 500.
+- Setlist page: holding Space no longer toggles play 30×/s; shortcuts ignore menus, dialogs and Comms;
+  a re-render during a drag no longer leaves the drag/auto-scroll stuck (and a reload mid-drag can't
+  move the wrong song); queued-jump highlights update live; tapping a song while stopped shows its
+  actions straight away; "Next" is right when the playing song is skipped.
+- Canvas: Enter on Cancel in a dialog no longer confirms (e.g. "Delete canvas?"); Escape stays in the
+  dialog; the settings panel follows edits that arrive after a reconnect.
+- Mixer (page and canvas widgets) reloads its values after a Wi-Fi dropout.
+- Lyrics tagger never silently switches to another track/song mid-tagging; Write is blocked with an
+  explanation instead.
+- Dark scrollbars and form controls on every page.
+
+### ✨ New
+- **Lyrics tagger** (`/lyrics/tag`, **Tag** on the Lyrics page). Paste a song's lyrics, play it in Live
+  and hold Space for each line. The lines are written as clips on the `+LYRICS` track. Taps use
+  Live's playhead in beats, so no audio upload, BPM or offset is needed and nothing drifts on tempo
+  changes. Includes redo-a-line (jumps back two bars), undo, a "shift all lines" nudge, a confirm
+  before replacing a song's existing clips, and **Restore previous lines**.
+- Works on Live 12.1 (via a temporary Session clip, so the track needs one empty clip slot) and
+  uses Live 12.2's direct arrangement clip creation when available.
+- `GET /api/lyrics/lines`, `POST /api/lyrics/write`, `POST /api/lyrics/restore`.
+- The tagger asks with an on-page box, not browser pop-ups (Enter = OK, Esc = Cancel).
+- **Level meters in the monitor mixer** (and canvas Mixer widgets): a green→red bar beside each
+  fader shows the track's output level in Live. Levels are read only while a mixer is open (~10/s
+  while playing, one round at a time) over their own `/meters` WebSocket.
+
+### 🔧 Fixes
+- **Pop-ups now work in the Mac app window.** The app's built-in browser silently ignored
+  confirmations and text prompts, so buttons that ask first did nothing there: Set tempo, Setlist name,
+  Reset order and the tagger's Write / Restore. They now show as normal macOS dialogs.
+
+---
+
 ## [3.4.0] — 2026-12-04
 
 Built for sessions that hold your whole catalogue, where the set is chosen and reordered later.

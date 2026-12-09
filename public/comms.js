@@ -57,6 +57,8 @@
   const MIX_COMMON = ['Me', 'Vocals', 'Backing vocals', 'Guitar', 'Bass', 'Kick', 'Snare', 'Drums', 'Keys', 'Click', 'Tracks', 'Talkback', 'Everything'];
   const MIX_WHO = ['Vocals', 'Guitar', 'Bass', 'Drums', 'Keys', 'Everyone’s'];
   const NOTIFY_MAX_AGE = 10 * 60 * 1000;
+  let clockSkew = 0;                       // server clock − this device's clock
+  const now = () => Date.now() + clockSkew;
   const NORMAL_HIDE_MS = 25000;
 
   /* ── Device settings ───────────────────────────────────────────────────── */
@@ -106,7 +108,7 @@
     return b;
   }
   function ago(ts) {
-    const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+    const s = Math.max(0, Math.round((now() - ts) / 1000));
     if (s < 10) return 'now';
     if (s < 60) return `${s}s ago`;
     if (s < 3600) return `${Math.floor(s / 60)}m ago`;
@@ -126,7 +128,12 @@
       let msg;
       try { msg = JSON.parse(evt.data); } catch { return; }
       if (msg.type === 'comms-init') {
+        // This device's clock vs the server's (message times are server times).
+        if (Number.isFinite(msg.payload.serverTime)) clockSkew = msg.payload.serverTime - Date.now();
         messages = msg.payload.messages || [];
+        // Messages cleared while this device was offline: drop their cards.
+        const live = new Set(messages.map((m) => m.id));
+        [...cards.keys()].forEach((id) => { if (!live.has(id)) removeCard(id); });
         roster = msg.payload.roster || [];
         messages.forEach((m) => maybeNotify(m));
         recountUnread();
@@ -203,7 +210,7 @@
 
   function maybeNotify(m) {
     if (!settings.notify || isMine(m) || !forMe(m) || seen.has(m.id) || ackedByMe(m)) return;
-    if (Date.now() - m.ts > NOTIFY_MAX_AGE) return;
+    if (now() - m.ts > NOTIFY_MAX_AGE) return;
     showCard(m);
     if (m.urgent) { buzz(); if (settings.sound) beep(); }
   }
@@ -294,7 +301,7 @@
 
   function recountUnread() {
     unread = messages.filter((m) => !isMine(m) && forMe(m) && !seen.has(m.id) && !ackedByMe(m)
-      && Date.now() - m.ts < NOTIFY_MAX_AGE).length;
+      && now() - m.ts < NOTIFY_MAX_AGE).length;
     document.querySelectorAll('[data-comms-open]').forEach((el) => {
       let badge = el.querySelector('.cm-badge');
       if (!badge) { badge = h('span', 'cm-badge'); el.appendChild(badge); }
@@ -318,17 +325,19 @@
     panel.setAttribute('aria-label', 'Comms');
 
     const head = h('div', 'cm-head');
-    backBtn = btn('cm-icon', '‹', back);
+    backBtn = btn('cm-icon', null, back);
+    backBtn.innerHTML = '<i class="fa-solid fa-chevron-left" aria-hidden="true"></i>';
     backBtn.setAttribute('aria-label', 'Back');
     titleEl = h('div', 'cm-title', 'Comms');
-    const x = btn('cm-icon', '×', close);
+    const x = btn('cm-icon', null, close);
+    x.innerHTML = '<i class="fa-solid fa-xmark" aria-hidden="true"></i>';
     x.setAttribute('aria-label', 'Close Comms');
     head.append(backBtn, titleEl, x);
 
     const routeRow = h('div', 'cm-route');
     whoBtn = btn('cm-who', '', () => go('me'));
     const toLabel = h('label', 'cm-to');
-    toLabel.append(h('span', null, 'To'));
+    toLabel.append(h('span', 'cm-k', 'To'));
     toSelect = h('select', 'cm-select');
     toSelect.setAttribute('aria-label', 'Send to');
     toSelect.addEventListener('change', () => { settings.to = toSelect.value; store.set('to', settings.to); });
@@ -391,7 +400,7 @@
     renderBody();
   }
   function renderChrome() {
-    whoBtn.textContent = me.name ? `You: ${me.name} ✎` : 'Set your name';
+    whoBtn.replaceChildren(h('span', 'cm-k', 'From'), h('span', 'cm-v', me.name || 'Set your name'));
     // Recipients: everyone, who's online, and the last choice even if offline.
     const names = [...roster.filter((n) => !same(n, me.name))];
     if (settings.to && !names.some((n) => same(n, settings.to))) names.push(settings.to);
@@ -419,8 +428,7 @@
     const grid = h('div', 'cm-grid');
     for (const cat of CATEGORIES) {
       const tile = btn(`cm-tile cm-c-${cat.color}`, null, () => go(cat.flow || 'cat', cat.id));
-      tile.append(h('span', 'cm-tile-label', cat.label),
-        h('span', 'cm-tile-sub', cat.hint || (cat.items || []).slice(0, 3).map((i) => typeof i === 'string' ? i : i.text).join(' · ')));
+      tile.append(h('span', 'cm-tile-label', cat.label));
       grid.appendChild(tile);
     }
     body.appendChild(grid);

@@ -19,7 +19,7 @@ const store = {
   get(key, fallback) { try { const v = localStorage.getItem('lc-lyrics-' + key); return v === null ? fallback : v; } catch { return fallback; } },
   set(key, value) { try { localStorage.setItem('lc-lyrics-' + key, value); } catch {} },
 };
-try { document.documentElement.setAttribute('data-theme', localStorage.getItem('lc-theme') || 'midnight'); } catch {}
+try { document.documentElement.setAttribute('data-theme', localStorage.getItem('lc-theme') || 'stage'); } catch {}
 
 /* ── State ───────────────────────────────────────────────────────────────── */
 let state = { connected: false, isPlaying: false, tempo: 120, currentBeat: 0, currentTime: 0 };

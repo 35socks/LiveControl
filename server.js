@@ -19,33 +19,90 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number.parseInt(process.env.PORT || "3000", 10);
 
 const app = express();
-app.use(express.json({ limit: "1mb" }));
-// Malformed JSON bodies would otherwise throw inside express.json() and
-// crash the request with an unhandled error / raw stack trace.
+
+/* ── Who may talk to the server ──────────────────────────────────────────── */
+// LiveControl runs on a LAN with no login, so two browser tricks matter:
+//  • Any web page a crew member has open could fire "simple" cross-site
+//    requests (e.g. POST /api/stop). Writes must carry a JSON content type,
+//    which a foreign page can only send after a CORS preflight that this
+//    server never approves; and an Origin, if sent, must match the Host.
+//  • DNS rebinding (evil.com resolving to this Mac): only accept Host names
+//    that are an IP address, localhost, a .local name or a single-label name.
+function allowedHost(hostHeader) {
+  const host = String(hostHeader || "").replace(/:\d+$/, "").replace(/^\[|\]$/g, "").toLowerCase();
+  return /^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(":") || host === "localhost" ||
+    /\.(local|lan|home|internal|localdomain|home\.arpa)$/.test(host) || /^[a-z0-9-]+$/.test(host);
+}
+function sameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin || origin === "null") return !origin;
+  try { return new URL(origin).host === req.headers.host; } catch { return false; }
+}
+app.use((req, res, next) => {
+  if (!allowedHost(req.headers.host)) return res.status(403).type("text/plain").send("Unknown host");
+  if (req.path.startsWith("/api") && req.method !== "GET" && req.method !== "HEAD") {
+    const json = String(req.headers["content-type"] || "").toLowerCase().startsWith("application/json");
+    if (!json || !sameOrigin(req)) return res.status(403).json({ ok: false, error: "Requests must come from LiveControl" });
+  }
+  next();
+});
+
+app.use(express.json({ limit: "256kb" }));
+// Malformed or oversized JSON bodies would otherwise throw inside
+// express.json() and come back as a raw 500.
 app.use((err, req, res, next) => {
   if (err?.type === "entity.parse.failed") {
     return res.status(400).json({ ok: false, error: "Malformed JSON body" });
   }
+  if (err?.type === "entity.too.large") return res.status(413).json({ ok: false, error: "Request too large" });
   next(err);
 });
 app.use(express.static(path.join(__dirname, "public")));
 // Synchronized lyrics live on their own page so they can be opened on any device.
 app.get("/lyrics", (req, res) => res.sendFile(path.join(__dirname, "public", "lyrics.html")));
+// Lyrics tagger: hold Space while Live plays to write lyric clips.
+app.get("/lyrics/tag", (req, res) => res.sendFile(path.join(__dirname, "public", "lyrics-tag.html")));
 // User-built views (big buttons, crew displays…). Layouts are stored on the host.
 app.get("/canvas", (req, res) => res.sendFile(path.join(__dirname, "public", "canvas.html")));
 // In-ear monitor mixer (sends to +RETURN returns only).
 app.get("/mixer", (req, res) => res.sendFile(path.join(__dirname, "public", "mixer.html")));
 
 const server = createServer(app);
-const wss    = new WebSocketServer({ server });
+// Clients only ever send tiny messages (comms-hello); a foreign page can't
+// open a socket (Origin must match), and dead phones are dropped by a ping.
+const wss    = new WebSocketServer({
+  server,
+  maxPayload: 8 * 1024,
+  verifyClient: ({ req }) => allowedHost(req.headers.host) && sameOrigin(req),
+});
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  }
+}, 15000);
+heartbeat.unref();
+wss.on("connection", (ws) => { ws.isAlive = true; ws.on("pong", () => { ws.isAlive = true; }); });
 
 // Two kinds of socket: the main one (playback state, lyrics, canvases) and
 // "/comms" (messages only), so Comms adds no traffic to the state stream.
+// A third kind, "/meters", carries only mixer level meters (~10 per second)
+// and exists only while a mixer is open, so the meters cost nothing otherwise.
 function broadcast(data, { comms = false } = {}) {
   const msg = JSON.stringify(data);
   for (const client of wss.clients) {
-    if (client.readyState === 1 && !!client.isComms === comms) client.send(msg);
+    // Skip a client that has stopped reading (bad Wi-Fi) instead of queueing
+    // ten full states a second for it.
+    if (client.readyState === 1 && !client.isMeters && !!client.isComms === comms && client.bufferedAmount < 1024 * 1024) client.send(msg);
   }
+}
+
+const meterClients = new Set();
+function sendMeters(levels) {
+  const msg = JSON.stringify({ type: "meters", payload: levels });
+  // A slow client (bad Wi-Fi) just skips frames instead of buffering them.
+  for (const ws of meterClients) if (ws.readyState === 1 && ws.bufferedAmount < 64 * 1024) ws.send(msg);
 }
 
 const comms = new Comms((type, payload) => broadcast({ type, payload }, { comms: true }));
@@ -54,10 +111,21 @@ const bridge = new AbletonBridge(
   (state) => broadcast({ type: "state", payload: state }),
   (lyrics) => broadcast({ type: "lyrics", payload: lyrics }),
   (event) => broadcast({ type: "mixer", payload: event }),
+  sendMeters,
 );
 
 wss.on("connection", (ws, req) => {
-  if (new URL(req.url || "/", "http://localhost").pathname === "/comms") {
+  const pathname = new URL(req.url || "/", "http://localhost").pathname;
+  if (pathname === "/meters") {
+    ws.isMeters = true;
+    meterClients.add(ws);
+    bridge.setMeterWatchers(meterClients.size);
+    const leave = () => { meterClients.delete(ws); bridge.setMeterWatchers(meterClients.size); };
+    ws.on("close", leave);
+    ws.on("error", leave);
+    return;
+  }
+  if (pathname === "/comms") {
     ws.isComms = true;
     ws.send(JSON.stringify({ type: "comms-init", payload: comms.snapshot() }));
     ws.on("message", (raw) => {
@@ -82,7 +150,8 @@ function ok(res, data = {}) { res.json({ ok: true, ...data }); }
 function fail(res, msg, status = 400) { res.status(status).json({ ok: false, error: msg }); }
 async function wrap(res, fn) {
   try { await fn(); }
-  catch (e) { console.error("[api]", e.message); fail(res, e.message, 500); }
+  // Errors the bridge marks as the user's (status 400) aren't server faults.
+  catch (e) { console.error("[api]", e.message); fail(res, e.message, e.status || 500); }
 }
 
 /* ── Connect info (QR / device syncing) ──────────────────────────────────── */
@@ -122,7 +191,7 @@ app.get("/api/state", (req, res) => res.json({ ok: true, payload: bridge.state }
 /* ── Live-dependent routes ───────────────────────────────────────────────── */
 // Commands sent while Live isn't connected would only fail (and ableton-js
 // turns them into an uncaught rejection) — answer clearly instead.
-const LIVE_ROUTES = /^\/api\/(play|stop|continue|next-cue|prev-cue|tempo|jump\/|reload|loop|mixer)/;
+const LIVE_ROUTES = /^\/api\/(play|stop|continue|next-cue|prev-cue|tempo|jump\/|reload|loop|mixer|lyrics\/(write|restore))/;
 app.use((req, res, next) => {
   if (req.method === "POST" && LIVE_ROUTES.test(req.path) && !bridge.connected) {
     return fail(res, "Ableton Live isn't connected", 503);
@@ -179,7 +248,9 @@ app.post("/api/settings/stop-after-song", (req, res) => wrap(res, async () => {
 }));
 
 app.post("/api/settings/setlist-name", (req, res) => wrap(res, async () => {
-  await bridge.setSetlistName(req.body.name);
+  const name = req.body?.name;
+  if (name != null && typeof name !== "string") return fail(res, "name must be text");
+  await bridge.setSetlistName(name);
   ok(res, { name: bridge.state.setlistName });
 }));
 
@@ -208,13 +279,51 @@ app.post("/api/loop", (req, res) => wrap(res, async () => {
   ok(res, { loop });
 }));
 
+/* ── Lyrics tagger ───────────────────────────────────────────────────────── */
+// Lines already on a lyric track in a song (raw clip names, flags intact).
+app.get("/api/lyrics/lines", (req, res) => {
+  const found = bridge.getLyricSongLines(req.query.track, req.query.song);
+  if (!found) return fail(res, "Lyrics track or song not found", 404);
+  ok(res, { ...found, backup: bridge.lyricsBackupInfo });
+});
+
+// Errors the user can fix (bad lines, no free slot…) come back as 400.
+async function lyricsWrite(res, fn) {
+  try { ok(res, await fn()); }
+  catch (e) {
+    console.error("[api] Lyrics:", e.message);
+    fail(res, e.message, e.status || 500);
+  }
+}
+
+app.post("/api/lyrics/write", (req, res) => lyricsWrite(res, async () => ({
+  result: await bridge.writeLyrics({ trackId: req.body?.track, songKey: req.body?.song, lines: req.body?.lines }),
+  backup: bridge.lyricsBackupInfo,
+})));
+
+app.post("/api/lyrics/restore", (req, res) => lyricsWrite(res, async () => ({
+  result: await bridge.restoreLyrics(),
+  backup: bridge.lyricsBackupInfo,
+})));
+
 /* ── Song metadata ───────────────────────────────────────────────────────── */
+// Saved per occurrence ("@name@position") so two songs with the same title
+// don't share notes/colour/skip; also under the title when it's unique, so
+// it survives moving the song in the arrangement.
+async function saveSongMeta(song, updates) {
+  await setSongMeta("@" + song.orderKey, updates);
+  if (bridge.setlist.filter((s) => s.name === song.name).length === 1) await setSongMeta(song.name, updates);
+}
+
+
 app.post("/api/song/:songId/notes", (req, res) =>
   wrap(res, async () => {
     const song = bridge.setlist.find((s) => s.id === req.params.songId);
     if (!song) return fail(res, "Song not found");
-    const notes = req.body.notes ?? "";
-    await setSongMeta(song.name, { notes });
+    const notes = req.body?.notes ?? "";
+    if (typeof notes !== "string") return fail(res, "notes must be text");
+    if (notes.length > 4000) return fail(res, "Notes are limited to 4000 characters");
+    await saveSongMeta(song, { notes });
     bridge.updateSongMeta(song.id, { notes });
     ok(res);
   })
@@ -224,8 +333,9 @@ app.post("/api/song/:songId/color", (req, res) =>
   wrap(res, async () => {
     const song = bridge.setlist.find((s) => s.id === req.params.songId);
     if (!song) return fail(res, "Song not found");
-    const color = req.body.color ?? "";
-    await setSongMeta(song.name, { color });
+    const color = req.body?.color ?? "";
+    if (typeof color !== "string" || !/^[a-z]{0,10}$/.test(color)) return fail(res, "Unknown colour");
+    await saveSongMeta(song, { color });
     bridge.updateSongMeta(song.id, { color });
     ok(res);
   })
@@ -236,7 +346,7 @@ app.post("/api/song/:songId/exclude", (req, res) =>
     const song = bridge.setlist.find((s) => s.id === req.params.songId);
     if (!song) return fail(res, "Song not found");
     const excluded = !!req.body.excluded;
-    await setSongMeta(song.name, { excluded });
+    await saveSongMeta(song, { excluded });
     bridge.updateSongMeta(song.id, { excluded });
     ok(res);
   })

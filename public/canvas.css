@@ -265,3 +265,10 @@
 .cv-pick-title { font: 700 10px var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--text3); }
 .cv-custom-field { display: flex; flex-direction: column; gap: 12px; }
 .cv-custom-field label:not(.inline) { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text2); }
+
+/* Phones: a wide canvas stacks into one scrolling column (not in edit mode). */
+@media (max-width: 640px) {
+  .cv-page:not(.editing) .cv-stage:has(.cv-grid.cv-wide) { overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .cv-page:not(.editing) .cv-grid.cv-wide { display: flex; flex-direction: column; height: auto; gap: 10px; }
+  .cv-page:not(.editing) .cv-grid.cv-wide > .cv-w { flex: none; height: clamp(96px, calc(var(--wh, 1) * 92px), 70vh); }
+}

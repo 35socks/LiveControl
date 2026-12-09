@@ -116,11 +116,13 @@ export function buildLyricsPayload(lyricTracks, songs) {
       .filter((l) => l.text !== "")
       .sort((a, b) => a.start - b.start);
 
-    const songEntries = ordered.map((song, i) => ({
+    // No song locators at all: one untitled group, so the lines still show.
+    const groups = ordered.length ? ordered : [{ id: "all", name: "", time: 0, sections: [] }];
+    const songEntries = groups.map((song, i) => ({
       songId: song.id,
       name: song.name,
       start: song.time,
-      end: ordered[i + 1]?.time ?? null,
+      end: groups[i + 1]?.time ?? null,
       items: [],
     }));
 
@@ -133,8 +135,8 @@ export function buildLyricsPayload(lyricTracks, songs) {
 
     // Interleave section headers.
     for (const entry of songEntries) {
-      const song = ordered.find((s) => s.id === entry.songId);
-      const sections = [...(song.sections || [])]
+      const song = groups.find((s) => s.id === entry.songId);
+      const sections = [...(song?.sections || [])]
         .filter((s) => Number.isFinite(s.time))
         .sort((a, b) => a.time - b.time);
       if (!sections.length) continue;

@@ -6,7 +6,7 @@
 #import <net/if.h>
 #import <string.h>
 
-@interface LiveControlApp : NSObject <NSApplicationDelegate>
+@interface LiveControlApp : NSObject <NSApplicationDelegate, WKUIDelegate>
 @property(nonatomic, strong) NSStatusItem *statusItem;
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) WKWebView *webView;
@@ -15,7 +15,7 @@
 @property(nonatomic, strong) NSURL *dataDirectory;
 @property(nonatomic, strong) NSURL *portFile;
 @property(nonatomic, strong) NSPopover *popover;
-@property(nonatomic, strong) NSView *statusDot;
+@property(nonatomic, strong) NSImageView *statusIcon;
 @property(nonatomic, strong) NSTextField *statusLabel;
 @property(nonatomic, strong) NSImageView *qrImageView;
 @property(nonatomic, strong) NSTextField *qrHintLabel;
@@ -67,13 +67,70 @@
     self.window.minSize = NSMakeSize(340, 420);
     self.window.releasedWhenClosed = NO;
     [self.window setFrameAutosaveName:@"LiveControlMainWindow"]; // remember the size/position you pick
-    self.window.backgroundColor = [NSColor colorWithRed:0.04 green:0.04 blue:0.04 alpha:1];
+    // Same charcoal as the web UI (Stage theme), dark title bar in any system mode.
+    self.window.backgroundColor = [NSColor colorWithRed:0.067 green:0.071 blue:0.078 alpha:1];
+    self.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     self.webView = [[WKWebView alloc] initWithFrame:self.window.contentView.bounds];
     self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    // Without a UI delegate, WKWebView silently drops alert()/confirm()/prompt():
+    // confirm() returns false and prompt() returns null, so buttons that ask
+    // first ("Write to Ableton", Set tempo…) appear to do nothing.
+    self.webView.UIDelegate = self;
     [self.window.contentView addSubview:self.webView];
     if (![self.window setFrameUsingName:@"LiveControlMainWindow"]) [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+}
+
+/* ── JavaScript alert / confirm / prompt (WKUIDelegate) ───────────────────── */
+
+// Shows the alert as a sheet on the main window (or app-modal if the window
+// is hidden) and reports which button was pressed. Called exactly once.
+- (void)presentAlert:(NSAlert *)alert completion:(void (^)(NSModalResponse response))completion {
+    if (self.window.visible && !self.window.attachedSheet) {
+        [alert beginSheetModalForWindow:self.window completionHandler:completion];
+    } else {
+        completion([alert runModal]);
+    }
+}
+
+- (NSAlert *)pageAlertWithMessage:(NSString *)message {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"LiveControl";
+    alert.informativeText = message ?: @"";
+    return alert;
+}
+
+- (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler {
+    NSAlert *alert = [self pageAlertWithMessage:message];
+    [alert addButtonWithTitle:@"OK"];
+    [self presentAlert:alert completion:^(NSModalResponse response) { completionHandler(); }];
+}
+
+- (void)webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL result))completionHandler {
+    NSAlert *alert = [self pageAlertWithMessage:message];
+    [alert addButtonWithTitle:@"OK"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [self presentAlert:alert completion:^(NSModalResponse response) {
+        completionHandler(response == NSAlertFirstButtonReturn);
+    }];
+}
+
+- (void)webView:(WKWebView *)webView runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
+    defaultText:(NSString *)defaultText initiatedByFrame:(WKFrameInfo *)frame
+    completionHandler:(void (^)(NSString *result))completionHandler {
+    NSAlert *alert = [self pageAlertWithMessage:prompt];
+    [alert addButtonWithTitle:@"OK"];
+    [alert addButtonWithTitle:@"Cancel"];
+    NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+    input.stringValue = defaultText ?: @"";
+    alert.accessoryView = input;
+    alert.window.initialFirstResponder = input;
+    [self presentAlert:alert completion:^(NSModalResponse response) {
+        completionHandler(response == NSAlertFirstButtonReturn ? input.stringValue : nil);
+    }];
 }
 
 - (void)configureMenuBar {
@@ -121,34 +178,39 @@ static NSTextField *LCLabel(NSString *text, CGFloat size, NSFontWeight weight, N
     return button;
 }
 
+// Popover layout (Stage design): title + gear, a big status icon and sentence,
+// the QR code, an address panel, and an "Open LiveControl" button.
 - (void)configurePopover {
-    const CGFloat width = 300;
-    NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, 420)];
+    const CGFloat width = 300, height = 556;
+    NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
 
-    // Header: status dot + "LiveControl is Running!" + gear
-    self.statusDot = [[NSView alloc] initWithFrame:NSMakeRect(18, 386, 10, 10)];
-    self.statusDot.wantsLayer = YES;
-    self.statusDot.layer.cornerRadius = 5;
-    [content addSubview:self.statusDot];
+    // Title row
+    NSTextField *title = LCLabel(@"LiveControl", 17, NSFontWeightMedium, NSColor.labelColor, NSTextAlignmentLeft);
+    title.frame = NSMakeRect(20, height - 42, 200, 22);
+    [content addSubview:title];
+    NSButton *gear = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:@"Settings"] target:self action:@selector(showSettingsMenu:)];
+    gear.frame = NSMakeRect(width - 46, height - 46, 28, 28);
+    gear.bordered = NO;
+    gear.toolTip = @"Settings";
+    gear.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightRegular];
+    [content addSubview:gear];
 
-    self.statusLabel = LCLabel(@"", 14, NSFontWeightSemibold, NSColor.labelColor, NSTextAlignmentLeft);
-    self.statusLabel.frame = NSMakeRect(36, 382, 214, 18);
+    // Big status icon (checkmark / clock / warning) and one sentence
+    self.statusIcon = [[NSImageView alloc] initWithFrame:NSMakeRect((width - 48) / 2, height - 110, 48, 48)];
+    self.statusIcon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:36 weight:NSFontWeightMedium];
+    [content addSubview:self.statusIcon];
+    self.statusLabel = LCLabel(@"", 14, NSFontWeightRegular, NSColor.labelColor, NSTextAlignmentCenter);
+    self.statusLabel.frame = NSMakeRect(20, height - 140, width - 40, 20);
     self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [content addSubview:self.statusLabel];
 
-    NSButton *gear = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:@"Settings"] target:self action:@selector(showSettingsMenu:)];
-    gear.frame = NSMakeRect(width - 44, 377, 28, 28);
-    gear.bordered = NO;
-    gear.toolTip = @"Settings";
-    [content addSubview:gear];
-
-    // QR code on a white card (needs light background to scan, even in Dark Mode)
-    NSView *card = [[NSView alloc] initWithFrame:NSMakeRect((width - 200) / 2, 168, 200, 200)];
+    // QR code on a white card (needs a light background to scan)
+    NSView *card = [[NSView alloc] initWithFrame:NSMakeRect((width - 180) / 2, height - 336, 180, 180)];
     card.wantsLayer = YES;
     card.layer.backgroundColor = NSColor.whiteColor.CGColor;
-    card.layer.cornerRadius = 10;
+    card.layer.cornerRadius = 12;
     [content addSubview:card];
-    self.qrImageView = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 12, 176, 176)];
+    self.qrImageView = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 12, 156, 156)];
     self.qrImageView.imageScaling = NSImageScaleProportionallyUpOrDown;
     [card addSubview:self.qrImageView];
 
@@ -156,38 +218,62 @@ static NSTextField *LCLabel(NSString *text, CGFloat size, NSFontWeight weight, N
     self.qrHintLabel.font = [NSFont systemFontOfSize:11.5];
     self.qrHintLabel.textColor = NSColor.secondaryLabelColor;
     self.qrHintLabel.alignment = NSTextAlignmentCenter;
-    self.qrHintLabel.frame = NSMakeRect(20, 130, width - 40, 32);
+    self.qrHintLabel.frame = NSMakeRect(24, height - 378, width - 48, 32);
     [content addSubview:self.qrHintLabel];
 
-    // URL rows
-    NSTextField *networkTitle = LCLabel(@"PHONE / TABLET", 10, NSFontWeightSemibold, NSColor.tertiaryLabelColor, NSTextAlignmentLeft);
-    networkTitle.frame = NSMakeRect(20, 106, width - 40, 14);
-    [content addSubview:networkTitle];
+    // Address panel: two rows on a rounded, slightly lighter box
+    NSView *panel = [[NSView alloc] initWithFrame:NSMakeRect(20, 84, width - 40, 86)];
+    panel.wantsLayer = YES;
+    panel.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.07].CGColor;
+    panel.layer.cornerRadius = 10;
+    [content addSubview:panel];
+    const CGFloat pw = width - 40;
+    NSTextField *networkTitle = LCLabel(@"Phone / tablet", 12, NSFontWeightSemibold, NSColor.labelColor, NSTextAlignmentLeft);
+    networkTitle.frame = NSMakeRect(14, 52, 110, 18);
+    [panel addSubview:networkTitle];
     self.networkURLLabel = [self urlLabel];
-    self.networkURLLabel.frame = NSMakeRect(20, 84, width - 66, 18);
-    [content addSubview:self.networkURLLabel];
+    self.networkURLLabel.frame = NSMakeRect(118, 52, pw - 118 - 36, 18);
+    [panel addSubview:self.networkURLLabel];
     self.networkCopyButton = [self copyButtonWithAction:@selector(copyNetworkAddress:)];
-    self.networkCopyButton.frame = NSMakeRect(width - 42, 81, 24, 24);
-    [content addSubview:self.networkCopyButton];
-
-    NSTextField *localTitle = LCLabel(@"THIS MAC", 10, NSFontWeightSemibold, NSColor.tertiaryLabelColor, NSTextAlignmentLeft);
-    localTitle.frame = NSMakeRect(20, 56, width - 40, 14);
-    [content addSubview:localTitle];
+    self.networkCopyButton.frame = NSMakeRect(pw - 34, 49, 24, 24);
+    [panel addSubview:self.networkCopyButton];
+    NSTextField *localTitle = LCLabel(@"This Mac", 12, NSFontWeightSemibold, NSColor.labelColor, NSTextAlignmentLeft);
+    localTitle.frame = NSMakeRect(14, 18, 110, 18);
+    [panel addSubview:localTitle];
     self.localURLLabel = [self urlLabel];
-    self.localURLLabel.frame = NSMakeRect(20, 34, width - 66, 18);
-    [content addSubview:self.localURLLabel];
+    self.localURLLabel.frame = NSMakeRect(118, 18, pw - 118 - 36, 18);
+    [panel addSubview:self.localURLLabel];
     self.localCopyButton = [self copyButtonWithAction:@selector(copyLocalAddress:)];
-    self.localCopyButton.frame = NSMakeRect(width - 42, 31, 24, 24);
-    [content addSubview:self.localCopyButton];
+    self.localCopyButton.frame = NSMakeRect(pw - 34, 15, 24, 24);
+    [panel addSubview:self.localCopyButton];
+
+    // Outlined "Open LiveControl" button
+    NSButton *open = [NSButton buttonWithTitle:@"Open LiveControl" target:self action:@selector(openFromPopover:)];
+    open.bordered = NO;
+    open.wantsLayer = YES;
+    open.layer.borderWidth = 1;
+    open.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.75].CGColor;
+    open.layer.cornerRadius = 7;
+    open.attributedTitle = [[NSAttributedString alloc] initWithString:@"Open LiveControl" attributes:@{
+        NSFontAttributeName: [NSFont systemFontOfSize:14 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: NSColor.whiteColor }];
+    open.frame = NSMakeRect((width - 170) / 2, 26, 170, 36);
+    [content addSubview:open];
 
     NSViewController *controller = [[NSViewController alloc] init];
     controller.view = content;
     self.popover = [[NSPopover alloc] init];
     self.popover.contentViewController = controller;
-    self.popover.contentSize = NSMakeSize(width, 420);
+    self.popover.contentSize = NSMakeSize(width, height);
     self.popover.behavior = NSPopoverBehaviorTransient;
     self.popover.animates = YES;
+    self.popover.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]; // matches the web UI
     [self refreshPopover];
+}
+
+- (void)openFromPopover:(id)sender {
+    [self.popover close];
+    [self showWindow];
 }
 
 static NSAttributedString *LCLink(NSString *url) {
@@ -202,8 +288,9 @@ static NSAttributedString *LCLink(NSString *url) {
 - (void)refreshPopover {
     if (!self.popover) return;
     BOOL running = self.port > 0 && !self.serverFailed;
-    NSColor *dot = self.serverFailed ? NSColor.systemRedColor : (running ? NSColor.systemGreenColor : NSColor.systemOrangeColor);
-    self.statusDot.layer.backgroundColor = dot.CGColor;
+    NSString *symbol = self.serverFailed ? @"exclamationmark.triangle" : (running ? @"checkmark" : @"clock");
+    self.statusIcon.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+    self.statusIcon.contentTintColor = self.serverFailed ? NSColor.systemRedColor : (running ? NSColor.whiteColor : NSColor.systemOrangeColor);
     self.statusLabel.stringValue = self.statusText ?: @"";
 
     NSString *network = [self networkURLString];
@@ -307,7 +394,7 @@ static NSAttributedString *LCLink(NSString *url) {
     if (parsedPort <= 0) return;
     self.port = parsedPort;
     [self.startupTimer invalidate]; self.startupTimer = nil;
-    [self setStatus:@"LiveControl is Running!" failed:NO];
+    [self setStatus:@"LiveControl is running." failed:NO];
     [self.webView loadRequest:[NSURLRequest requestWithURL:self.localURL]];
 }
 

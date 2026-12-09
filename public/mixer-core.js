@@ -38,6 +38,57 @@
     return p;
   }
 
+  /* ── Level meters ───────────────────────────────────────────────────────
+   * Their own "/meters" socket, open only while a console is on the page;
+   * the server reads levels from Live only while someone is connected. */
+  const meterLevels = new Map();   // strip key → { target, shown, at }
+  let meterWs = null, meterRetry = null, meterRaf = 0, lastFrame = 0;
+
+  function meterConnect() {
+    if (meterWs || !instances.size) return;
+    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/meters`);
+    meterWs = ws;
+    ws.onmessage = (e) => {
+      let msg;
+      try { msg = JSON.parse(e.data); } catch { return; }
+      if (msg.type !== 'meters' || !msg.payload) return;
+      const now = performance.now();
+      for (const [key, v] of Object.entries(msg.payload)) {
+        const s = meterLevels.get(key) || { shown: 0 };
+        s.target = Math.min(1, Math.max(0, Number(v) || 0));
+        s.at = now;
+        meterLevels.set(key, s);
+      }
+    };
+    ws.onclose = () => {
+      if (meterWs === ws) meterWs = null;
+      clearTimeout(meterRetry);
+      if (instances.size) meterRetry = setTimeout(meterConnect, 2000);
+    };
+    ws.onerror = () => ws.close();
+    if (!meterRaf) meterRaf = requestAnimationFrame(meterFrame);
+  }
+
+  function meterDisconnect() {
+    clearTimeout(meterRetry);
+    const ws = meterWs;
+    meterWs = null;
+    if (ws) { ws.onclose = null; ws.close(); }
+    meterLevels.clear();
+  }
+
+  // Quick rise, smooth fall (like a hardware meter); no data for a moment → falls to zero.
+  function meterFrame(t) {
+    meterRaf = instances.size ? requestAnimationFrame(meterFrame) : 0;
+    const dt = Math.min(0.1, (t - (lastFrame || t)) / 1000);
+    lastFrame = t;
+    for (const s of meterLevels.values()) {
+      const target = t - s.at > 1500 ? 0 : s.target;
+      s.shown = target >= s.shown ? target : Math.max(target, s.shown - dt * 1.6);
+    }
+    instances.forEach((i) => i.paintMeters());
+  }
+
   function findObj(id, returnIndex) {
     if (!data) return null;
     if (id.startsWith('send:')) return data.tracks.find((t) => t.key === id.slice(5))?.sends[returnIndex] || null;
@@ -230,6 +281,7 @@
         if (m.kind === 'fader') {
           body = `<div class="mx-fader" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="100" aria-label="${esc(m.title)}">
               ${m.scaled ? `<div class="mx-fader-ticks">${ticks}</div>` : ''}
+              ${m.id.startsWith('send:') ? '<div class="mx-meter" aria-hidden="true"><div class="mx-meter-fill"></div></div>' : ''}
               <div class="mx-fader-track"><div class="mx-fader-fill"></div></div>
               <div class="mx-thumb"></div>
             </div>`;
@@ -256,6 +308,7 @@
           m, el, val: el.querySelector('.mx-val'),
           fader: el.querySelector('.mx-fader'), fill: el.querySelector('.mx-fader-fill'), thumb: el.querySelector('.mx-thumb'),
           sw: el.querySelector('.mx-switch'), choice: el.querySelector('.mx-choice'),
+          meter: el.querySelector('.mx-meter-fill'), meterKey: m.id.startsWith('send:') ? m.id.slice(5) : null, meterShown: -1,
         };
         strips.set(m.id, entry);
         bind(entry);
@@ -436,6 +489,18 @@
         catch (e) { strips.clear(); consoleEl.replaceChildren(); emptyEl.innerHTML = esc(e.message); emptyEl.classList.remove('hidden'); updateScroller(); }
       },
       render,
+      paintMeters() {
+        if (destroyed) return;
+        strips.forEach((entry) => {
+          if (!entry.meter) return;
+          const v = meterLevels.get(entry.meterKey)?.shown || 0;
+          if (Math.abs(v - entry.meterShown) < 0.002) return;
+          entry.meterShown = v;
+          // Clip instead of scale, so the green→red gradient stays put.
+          const hide = `${((1 - v) * 100).toFixed(1)}%`;
+          entry.meter.style.clipPath = rows ? `inset(0 ${hide} 0 0)` : `inset(${hide} 0 0 0)`;
+        });
+      },
       set(next) { Object.assign(o, next); render(); },
       setLocked(v) { o.locked = !!v; applyLock(); },
       isMoving(id, ri) { return strips.has(id) && (id.startsWith('param:') || ri === o.returnIndex) && (moving.get(id) || 0) > Date.now(); },
@@ -446,9 +511,13 @@
         if ((moving.get(id) || 0) > Date.now()) { if (entry.m.obj.display) entry.val.textContent = entry.m.obj.display; return; }
         paint(entry);
       },
-      destroy() { destroyed = true; ro.disconnect(); instances.delete(inst); root.replaceChildren(); },
+      destroy() {
+        destroyed = true; ro.disconnect(); instances.delete(inst); root.replaceChildren();
+        if (!instances.size) meterDisconnect();
+      },
     };
     instances.add(inst);
+    meterConnect();
     return inst;
   }
 

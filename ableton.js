@@ -5,7 +5,8 @@
 import { Ableton } from "ableton-js";
 import { parseCuePoints, mergeMetadata, findActiveSong, findActiveSection } from "./setlist.js";
 import { loadMeta, clearCache, setSetting } from "./storage.js";
-import { buildLyricsPayload } from "./lyrics-parser.js";
+import { buildLyricsPayload, parseTrackName } from "./lyrics-parser.js";
+import { planLyricWrite, inRange } from "./lyrics-writer.js";
 
 const BROADCAST_INTERVAL_MS = 100;
 // Send scheduled jumps this much early to cover the UDP hop + the Remote
@@ -14,6 +15,8 @@ const JUMP_LEAD_MS = 12;
 // A position change bigger than this between two ticks is a jump, not playback.
 const JUMP_DETECT_BEATS = 2;
 const NOTE_LOOKAHEAD_BARS = 16; // upcoming notes are announced this far ahead
+const METER_INTERVAL_MS = 100;  // mixer level meters while playing (~10 per second)
+const METER_IDLE_MS = 500;      // …and how often to look again while stopped
 
 // Beats per step of Live's global launch quantization (bars scale with the
 // time signature). Cue jumps in Live use this same setting.
@@ -28,11 +31,19 @@ function quantumBeats(quantization, sigNum = 4, sigDen = 4) {
   return table[String(quantization)] ?? bar;
 }
 
+// A request the user can fix (bad input, missing slot…): answered with 400, not 500.
+function userError(message) {
+  return Object.assign(new Error(message), { status: 400 });
+}
+
 export class AbletonBridge {
-  constructor(onStateChange, onLyricsChange = () => {}, onMixerChange = () => {}) {
+  constructor(onStateChange, onLyricsChange = () => {}, onMixerChange = () => {}, onMeters = () => {}) {
     this.onStateChange = onStateChange;
     this.onLyricsChange = onLyricsChange;
     this.onMixerChange = onMixerChange;
+    this.onMeters = onMeters;
+    this._meterWatchers = 0;          // open mixers wanting level meters
+    this._meterLoop = null;
     this._mixer = null;            // Promise<{ returns, strips, min, max }> once loaded
     this._mixerUnsubs = [];
     this.ableton = new Ableton({
@@ -98,6 +109,12 @@ export class AbletonBridge {
     this._liveLoopKey = null;   // last loop range pushed to Live ("off" when disabled)
     this._liveLoopOk = false;   // true once Live's own loop brackets are confirmed
     this._liveLoopChain = Promise.resolve();
+    this._loadChain = Promise.resolve(); // setlist loads run one at a time
+    this._tempoMap = new Map();       // orderKey → { sec, beats } (per-song tempo)
+    this._learnPrevBeat = 0;
+    this._lyricsWriting = false;      // a Lyrics tagger write is in progress
+    this._lyricsBackup = null;        // clips the last write replaced (for Restore)
+    this._clipMode = null;            // "direct" (Live 12.2+) or "session"
   }
 
   async start() {
@@ -107,6 +124,7 @@ export class AbletonBridge {
     this.ableton.on("connect", async () => {
       console.log("[ableton] Connected");
       this.connected = true;
+      this._clipMode = null; // Live may have been relaunched as another version
       this._firedStops.clear();
       this._firedSongEnds.clear();
       this._firedPauses.clear();
@@ -161,6 +179,7 @@ export class AbletonBridge {
       song.addListener("is_playing", (val) => {
         this.state.isPlaying = val;
         if (!val) {
+          this._saveTempoMap(); // keep what this run measured
           this._loopAwaitingReturn = false;
           this._clearScheduledJump();
           this._clearScheduledStop();
@@ -172,6 +191,10 @@ export class AbletonBridge {
       }),
       song.addListener("tempo", (val) => {
         this.state.tempo = val;
+        if (!this.state.isPlaying && this._provisionalFor) {
+          clearTimeout(this._provisionalTimer);
+          this._provisionalTimer = setTimeout(() => this._provisionalTempo(), 250);
+        }
         this.state.setlist = this._serializeSetlist();
         this.state.currentTime = this._currentBeatTime * this._secondsPerBeat();
         this._updateActivePosition(this._currentBeatTime);
@@ -186,6 +209,7 @@ export class AbletonBridge {
         this._broadcastNow();
       }),
       song.addListener("current_song_time", (val) => {
+        this._learnTempo(val);
         this._currentBeatTime = val;
         this._beatRxAt = Date.now();
         this.state.currentBeat = val;
@@ -256,17 +280,24 @@ export class AbletonBridge {
     }
   }
 
-  async _loadSetlist({ strict = false } = {}) {
+  // One load at a time: overlapping reloads (two devices, a lyrics write,
+  // a reconnect) used to interleave and duplicate lyric/guide tracks.
+  _loadSetlist(opts = {}) {
+    const run = this._loadChain.catch(() => {}).then(() => this._doLoadSetlist(opts));
+    this._loadChain = run;
+    return run;
+  }
+
+  async _doLoadSetlist({ strict = false } = {}) {
     try {
       await clearCache();
       const [cueObjects, tracks] = await Promise.all([
         this.ableton.song.get("cue_points"),
         strict ? this.ableton.song.get("tracks") : this.ableton.song.get("tracks").catch(() => []),
       ]);
-      this.rawCuePoints = cueObjects;
       const sectionClips = [];
-      this.lyricTracks = [];
-      this.guideTracks = [];
+      const lyricTracks = [];
+      const guideTracks = [];
       const trackNames = [];
       for (const track of tracks) {
         const trackName = String(track.raw?.name || "");
@@ -277,9 +308,9 @@ export class AbletonBridge {
         // Plain "+GUIDE" (spoken cues / click guide). "+LOOPGUIDE" and
         // "+JUMPGUIDE" don't contain the literal "+GUIDE", so no overlap.
         const isGuide = /\+GUIDE\b/i.test(trackName);
-        if (isLoopGuide) this.guideTracks.push({ track, mode: "loop", lastMute: null });
-        if (isJumpGuide) this.guideTracks.push({ track, mode: "jump", lastMute: null });
-        if (isGuide) this.guideTracks.push({ track, mode: "guide", lastMute: null });
+        if (isLoopGuide) guideTracks.push({ track, mode: "loop", lastMute: null });
+        if (isJumpGuide) guideTracks.push({ track, mode: "jump", lastMute: null });
+        if (isGuide) guideTracks.push({ track, mode: "guide", lastMute: null });
         // Musical tracks, offered in Comms "More / Less <track>" requests.
         if (!isSections && !isLyrics && !isLoopGuide && !isJumpGuide && !isGuide) {
           const clean = trackName.replace(/\+[A-Z]+\b/gi, "").replace(/\[[^\]]*\]/g, "").replace(/\s+/g, " ").trim();
@@ -288,9 +319,10 @@ export class AbletonBridge {
         if (!isSections && !isLyrics) continue;
         const clips = await track.get("arrangement_clips").catch(() => []);
         if (isLyrics) {
-          this.lyricTracks.push({
+          lyricTracks.push({
             // Keep the full track name; lyrics-parser reads its [flags].
             name: trackName,
+            track, // the Live track itself, for the Lyrics tagger's writes
             clips: clips.map((clip) => clip.raw || {}).map((raw) => ({
               start: Number(raw.start_time), end: Number(raw.end_time),
               name: raw.name, color: raw.color,
@@ -305,9 +337,12 @@ export class AbletonBridge {
           }
         }
       }
-      this.trackNames = trackNames;
       const parsed = parseCuePoints(cueObjects, sectionClips);
       const meta   = await loadMeta();
+      this.rawCuePoints = cueObjects;
+      this.lyricTracks = lyricTracks;
+      this.guideTracks = guideTracks;
+      this.trackNames = trackNames;
       this.jumpMode = ["quantized", "end-of-section", "end-of-song", "dynamic", "manual"].includes(meta.settings?.jumpMode)
         ? meta.settings.jumpMode
         : this.jumpMode;
@@ -315,16 +350,44 @@ export class AbletonBridge {
       // restored from disk (a forgotten toggle must not stop a later show).
       this.state.jumpMode = this.jumpMode;
       this.state.setlistName = typeof meta.settings?.setlistName === "string" ? meta.settings.setlistName : "";
+      const saved = meta.settings?.tempoMap;
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+        for (const [k, v] of Object.entries(saved)) {
+          if (Number(v?.sec) > 0 && Number(v?.beats) > 0 && !this._tempoMap.has(k)) {
+            this._tempoMap.set(k, { sec: Number(v.sec), beats: Number(v.beats), ...(v.provisional ? { provisional: true } : {}) });
+          }
+        }
+      }
       this.setlist = mergeMetadata(parsed, meta);
+      this._dropStaleTargets();
       this.state.setlist = this._serializeSetlist();
+      this._updateActivePosition(this._currentBeatTime);
       this._buildLyrics();
       console.log(`[ableton] Loaded ${this.setlist.length} songs`);
     } catch (err) {
       if (strict) throw err;
-      console.error("[ableton] Failed to load setlist:", err.message);
-      this.setlist = [];
-      this.state.setlist = [];
-      this._buildLyrics();
+      // Keep showing the last good setlist (e.g. Live timed out mid-show).
+      console.error("[ableton] Failed to load setlist (keeping the previous one):", err.message);
+    }
+  }
+
+  // After a reload, a queued jump or loop whose song/section is gone (marker
+  // renamed or deleted, or a different set opened) is dropped rather than
+  // left pointing at nothing. Ids are stable, so unchanged targets survive.
+  _dropStaleTargets() {
+    const songOf = (id) => this.setlist.find((s) => s.id === id);
+    const sectionOk = (song, id) => !id || song?.sections.some((x) => x.id === id);
+    const pj = this.pendingJump;
+    if (pj && !(pj.noteId ? this.setlist.some((s) => s.noteMarkers.some((n) => n.id === pj.noteId))
+      : songOf(pj.songId) && sectionOk(songOf(pj.songId), pj.sectionId))) {
+      this.cancelPendingJump();
+    }
+    const loop = this.state.loop;
+    if (loop?.active && !(songOf(loop.songId) && sectionOk(songOf(loop.songId), loop.sectionId))) {
+      this.clearLoop().catch((e) => console.error("[ableton] Could not clear a stale loop:", e.message));
+    }
+    if (this._jumpGuideCueId && !this.setlist.some((s) => s.sections.some((x) => x.id === this._jumpGuideCueId))) {
+      this._jumpGuideCueId = null;
     }
   }
 
@@ -350,7 +413,18 @@ export class AbletonBridge {
 
   _serializeSetlist() {
     const scale = this._secondsPerBeat();
-    return this.setlist.map((song) => ({
+    return this.setlist.map((song) => this._serializeSong(song, scale));
+  }
+
+  _serializeSong(song, scale) {
+    // Positions (time, sections[].time …) use the current tempo so they stay
+    // comparable with currentTime. Lengths shown in lists ("listedSec") use
+    // the song's own tempo, so a 180 BPM song doesn't make every other song
+    // look shorter while it plays.
+    const own = this._songScale(song);
+    const len = song.durationWithoutEnd ?? song.duration;
+    const sectionEnd = (i) => song.sections[i + 1]?.time ?? (song.duration == null ? null : song.time + song.duration);
+    return ({
       id:              song.id,
       name:            song.name,
       orderKey:        song.orderKey,
@@ -365,8 +439,11 @@ export class AbletonBridge {
       nosong:          !!song.nosong,
       classes:         song.classes || [],
       pause:           !!song.pause,
-      sections:        song.sections.map((s) => ({
+      listedSec:       len == null ? null : Math.round(len * own),
+      tempoLearned:    !!this._tempoMap.get(song.orderKey) && !this._tempoMap.get(song.orderKey).provisional,
+      sections:        song.sections.map((s, i) => ({
         id: s.id, name: s.name, time: s.time * scale, loopMode: s.loopMode, skipped: !!s.skipped,
+        listedSec: sectionEnd(i) == null ? null : Math.round(Math.max(0, sectionEnd(i) - s.time) * own),
         loopCount: s.loopCount || null, pause: !!s.pause, quick: !!s.quick,
         description: s.description || "", color: s.color || "",
       })),
@@ -389,7 +466,74 @@ export class AbletonBridge {
       // Present only when a [NEXTMARKER] cue moved the real start point
       // later than the song's own cue (i.e. skips lead-in silence).
       introSkip:       song.startCue.time > song.time ? song.startCue.time * scale : null,
-    }));
+    });
+  }
+
+  /* ── Per-song tempo (for lengths in sets with tempo changes) ───────────── */
+  // Seconds per beat for a song: measured while it plays (following Live's
+  // tempo, automation included), remembered on disk. Never played yet: the
+  // tempo seen when it was first reached, or else the current tempo.
+  _songScale(song) {
+    const t = this._tempoMap.get(song.orderKey);
+    return t && t.beats > 0 ? t.sec / t.beats : this._secondsPerBeat();
+  }
+
+  _learnTempo(beat) {
+    const prev = this._learnPrevBeat;
+    this._learnPrevBeat = beat;
+    const tempo = Number(this.state.tempo);
+    if (!(tempo > 0)) return;
+    const song = this.setlist[this.state.activeSongIndex];
+    if (!song || !Number.isFinite(song.duration)) return;
+    if (!this.state.isPlaying) {
+      // Cued while stopped: Live sends the new position before the new
+      // tempo, so read the tempo a moment later (see _provisionalTempo).
+      if (song.orderKey !== this._provisionalFor) {
+        this._provisionalFor = song.orderKey;
+        clearTimeout(this._provisionalTimer);
+        this._provisionalTimer = setTimeout(() => this._provisionalTempo(), 500);
+      }
+      return;
+    }
+    this._provisionalFor = null;
+    const d = beat - prev;
+    // Normal playback only: not a jump, inside the song.
+    if (!(d > 0 && d < 4) || prev < song.time || beat > song.time + song.duration) return;
+    let t = this._tempoMap.get(song.orderKey);
+    // A first guess is replaced by what's measured while it plays.
+    if (!t || t.provisional) { t = { sec: 0, beats: 0 }; this._tempoMap.set(song.orderKey, t); }
+    t.sec += d * 60 / tempo;
+    t.beats += d;
+    // Recent plays count most: keep about two plays' worth.
+    if (t.beats > song.duration * 2) { t.sec /= 2; t.beats /= 2; }
+    this._tempoDirty = true;
+    const now = Date.now();
+    if (now - (this._tempoSavedAt || 0) > 15000) this._saveTempoMap(now);
+  }
+
+  // A song cued while stopped, never measured: use the tempo Live shows at
+  // its start as a first guess (also called when the tempo changes while
+  // stopped, which is Live applying its tempo automation at the playhead).
+  _provisionalTempo() {
+    if (this.state.isPlaying) return;
+    const song = this.setlist[this.state.activeSongIndex];
+    const tempo = Number(this.state.tempo);
+    if (!song || !(tempo > 0)) return;
+    const t = this._tempoMap.get(song.orderKey);
+    if (t && !t.provisional) return;
+    this._tempoMap.set(song.orderKey, { sec: 60 / tempo, beats: 1, provisional: true });
+    this._tempoDirty = true;
+    this._saveTempoMap();
+    this._broadcastNow();
+  }
+
+  _saveTempoMap(now = Date.now()) {
+    if (!this._tempoDirty) return;
+    this._tempoDirty = false;
+    this._tempoSavedAt = now;
+    const out = {};
+    for (const [k, v] of this._tempoMap) out[k] = { sec: Math.round(v.sec * 1000) / 1000, beats: Math.round(v.beats * 1000) / 1000, ...(v.provisional ? { provisional: true } : {}) };
+    setSetting("tempoMap", out).catch((e) => console.error("[ableton] Could not save song tempos:", e.message));
   }
 
   _updateActivePosition(currentTime) {
@@ -520,6 +664,12 @@ export class AbletonBridge {
     if (this.state.loop?.source === "manual") return;
     // "+LOOP:1" means "play once" — nothing to loop.
     if (!here?.cue.loopMode || here.cue.loopCount === 1 || cueId === this._suppressedLoopCueId) {
+      // Live refused its loop brackets, so _checkAutoStop wraps the loop
+      // itself — right after this, on this same tick. Don't drop the loop
+      // the moment the playhead crosses its end, or that jump never happens.
+      const r = this._loopBeatRange;
+      if (this.state.loop?.source === "cue" && !this._liveLoopOk && r &&
+          this._lastSeenTime < r.end && beat >= r.end && beat < r.end + 4) return;
       if (this.state.loop?.source === "cue") {
         this.state.loop = null;
         this._loopBeatRange = null;
@@ -550,7 +700,8 @@ export class AbletonBridge {
   _countLoopPass(previousTime, currentTime) {
     const loop = this.state.loop;
     const range = this._loopBeatRange;
-    if (!loop?.active || loop.source !== "cue" || !loop.count || !range) return;
+    // Only Live playing through the loop end counts (not a manual seek while stopped).
+    if (!loop?.active || loop.source !== "cue" || !loop.count || !range || !this.state.isPlaying) return;
     const wrapped = currentTime < previousTime - 0.5 &&
       previousTime >= range.end - 2 && currentTime <= range.start + 2;
     if (!wrapped) return;
@@ -609,9 +760,14 @@ export class AbletonBridge {
     // Stop After Song: stop exactly where the current song ends (timed, not
     // detected late), whatever ends it — STOP, SONG END or the next song.
     let stopEnd = null;
+    // A loop whose end is the song's end keeps looping: the stop waits until
+    // the loop is switched off.
+    const loopsAtEnd = (end) => this.state.loop?.active && this._loopBeatRange &&
+      Math.abs(this._loopBeatRange.end - end) < 0.5;
     if (this.stopAfterSong) {
       const info = this._songEndAt(currentTime);
-      if (info && info.end > currentTime) {
+      if (info && loopsAtEnd(info.end)) this._clearScheduledStop();
+      else if (info && info.end > currentTime) {
         stopEnd = info.end;
         this._scheduleStop(info.end, info.song);
       } else this._clearScheduledStop();
@@ -633,8 +789,12 @@ export class AbletonBridge {
     // SET instead — timed to land on the boundary. After the last song of
     // the set, playback stops there instead of playing on into songs that
     // aren't in the set.
-    if (!this.pendingJump && !this.stopAfterSong && !this.state.loop?.active &&
-        (!this._scheduledJump || this._scheduledJump.kind === "flow")) {
+    // A loop, Stop After Song or a queued jump takes over: also cancel a flow
+    // jump armed before it (it would otherwise fire at a loop end that sits
+    // on the song boundary and jump out of the loop).
+    const flowAllowed = !this.pendingJump && !this.stopAfterSong && !this.state.loop?.active;
+    if (!flowAllowed && this._scheduledJump?.kind === "flow") this._clearScheduledJump();
+    if (flowAllowed && (!this._scheduledJump || this._scheduledJump.kind === "flow")) {
       const flow = this._setFlowAt(currentTime);
       if (flow && flow.boundary > currentTime) {
         const next = flow.next;
@@ -668,7 +828,7 @@ export class AbletonBridge {
     // (e.g. the toggle was switched on a moment before the song ended).
     if (this.stopAfterSong) {
       const info = this._songEndAt(previousTime);
-      if (info && previousTime < info.end && currentTime >= info.end) {
+      if (info && previousTime < info.end && currentTime >= info.end && !loopsAtEnd(info.end)) {
         this._stopAtSongEnd(info.song, "Stop after song").catch((err) => console.error("[ableton] Stop after song failed:", err.message));
         return;
       }
@@ -759,6 +919,8 @@ export class AbletonBridge {
   // Back to the arrangement's own order (forgets the saved order).
   resetOrder() {
     this.setlist.sort((a, b) => a.time - b.time);
+    this.state.setlist = this._serializeSetlist();
+    this._updateActivePosition(this._currentBeatTime); // activeSongIndex is a display-order index
     this._broadcastNow();
   }
 
@@ -1270,6 +1432,144 @@ export class AbletonBridge {
     this._broadcastNow();
   }
 
+  /* ── Lyrics tagger (/lyrics/tag) ────────────────────────────────────────── */
+  // Lyric tracks are addressed by the id the lyrics payload already uses
+  // ("<index>:<display name>"), so a renamed or reordered track is noticed.
+  _lyricTrack(trackId) {
+    return this.lyricTracks.find((t, i) => `${i}:${parseTrackName(t.name).name}` === String(trackId)) || null;
+  }
+
+  // A song owns everything from its locator up to the next song's locator,
+  // the same rule the lyrics pages use to group lines. Songs are addressed
+  // by orderKey ("name@position"): ids are regenerated on every reload, and
+  // each write reloads.
+  _songRange(songKey) {
+    const song = this.setlist.find((s) => s.orderKey === String(songKey));
+    return song ? { song, range: { start: song.time, end: this._nextSongTime(song) } } : null;
+  }
+
+  // Lines already on a lyric track inside one song, with raw clip names
+  // (their [flags] intact), so the tagger can start from them; plus the
+  // song's range in beats (end: null for the last song in the set).
+  getLyricSongLines(trackId, songKey) {
+    const ref = this._lyricTrack(trackId);
+    const found = this._songRange(songKey);
+    if (!ref || !found) return null;
+    const lines = ref.clips
+      .filter((c) => inRange(c.start, found.range) && String(c.name || "").trim())
+      .sort((a, b) => a.start - b.start)
+      .map((c) => ({ text: String(c.name), start: c.start, end: c.end }));
+    const { start, end } = found.range;
+    return { lines, range: { start, end: Number.isFinite(end) ? end : null } };
+  }
+
+  /** Replace a song's clips on a lyric track with freshly tagged lines. */
+  async writeLyrics({ trackId, songKey, lines } = {}) {
+    const ref = this._lyricTrack(trackId);
+    if (!ref) throw userError("Lyrics track not found. Reload and pick it again.");
+    const found = this._songRange(songKey);
+    if (!found) throw userError("Song not found");
+    const { clips, errors } = planLyricWrite(lines, found.range);
+    if (errors.length) throw userError(errors[0]);
+    if (!clips.length) throw userError("No tagged lines to write");
+    return this._replaceLyricClips(String(trackId), ref, found, clips);
+  }
+
+  /** Put back what the last write (or restore) replaced. Restoring twice redoes. */
+  async restoreLyrics() {
+    const backup = this._lyricsBackup;
+    if (!backup) throw userError("Nothing to restore");
+    const ref = this._lyricTrack(backup.trackId);
+    if (!ref || ref.name !== backup.trackName) throw userError("The lyrics track has changed since the last write, so it can't be restored");
+    const found = this._songRange(backup.songKey);
+    if (!found) throw userError("Song not found");
+    return this._replaceLyricClips(backup.trackId, ref, found, backup.clips);
+  }
+
+  get lyricsBackupInfo() {
+    const b = this._lyricsBackup;
+    return b ? { songKey: b.songKey, songName: b.songName, trackId: b.trackId, clipCount: b.clips.length } : null;
+  }
+
+  async _replaceLyricClips(trackId, ref, { song, range }, clips) {
+    if (!this.connected) throw userError("Ableton Live isn't connected");
+    if (this._lyricsWriting) throw userError("Already writing lyrics. Wait for it to finish.");
+    this._lyricsWriting = true;
+    const track = ref.track;
+    let changing = false, written = 0;
+    try {
+      if (!(await track.get("has_midi_input").catch(() => true))) {
+        throw userError(`“${ref.name}” is an audio track. Lyrics need a MIDI track.`);
+      }
+      const mode = await this._clipCreateMode();
+      // The 12.1 route goes through a Session slot: find one before deleting anything.
+      const slot = mode === "session" ? await this._freeClipSlot(track, ref.name) : null;
+      const existing = (await track.get("arrangement_clips")).filter((c) => inRange(c.raw?.start_time, range));
+      // Saved before anything changes, so a write that fails half-way can still be undone.
+      this._lyricsBackup = {
+        trackId, trackName: ref.name, songKey: song.orderKey, songName: song.name,
+        clips: existing.map((c) => ({ name: String(c.raw.name ?? ""), start: Number(c.raw.start_time), end: Number(c.raw.end_time) })),
+      };
+      changing = true;
+      for (const clip of existing) await track.deleteClip(clip);
+      for (const clip of clips) {
+        await this._createLyricClip(track, clip, mode, slot);
+        written++;
+      }
+      console.log(`[ableton] Lyrics: wrote ${written} clips to "${ref.name}" in "${song.name}" (replaced ${existing.length}, ${mode})`);
+      return { written, replaced: existing.length, songName: song.name, method: mode };
+    } catch (err) {
+      if (!changing) throw err;
+      throw Object.assign(new Error(`${err.message} (${written} of ${clips.length} lines written; Restore puts the old lines back)`), { status: err.status });
+    } finally {
+      this._lyricsWriting = false;
+      if (changing) await this.reloadSetlist().catch((e) => console.error("[ableton] Reload after lyrics write failed:", e.message));
+    }
+  }
+
+  // Live 12.2 added Track.create_midi_clip (straight into the arrangement).
+  // Older Lives (11, 12.0, 12.1) get there through a temporary Session clip.
+  async _clipCreateMode() {
+    if (this._clipMode) return this._clipMode;
+    const app = this.ableton.application;
+    const version = await Promise.all([app.get("major_version"), app.get("minor_version")]).catch(() => null);
+    if (!version) return "session"; // unknown: the route that works everywhere, and ask again next time
+    const [major, minor] = version.map(Number);
+    this._clipMode = major > 12 || (major === 12 && minor >= 2) ? "direct" : "session";
+    return this._clipMode;
+  }
+
+  async _freeClipSlot(track, trackName) {
+    const slots = await track.get("clip_slots");
+    const slot = slots.find((s) => s.raw && !s.raw.has_clip);
+    if (!slot) {
+      throw userError(`“${trackName}” needs one empty clip slot in Session view (Live 12.1 writes clips through it). Clear a slot or add a scene, then try again.`);
+    }
+    return slot;
+  }
+
+  async _createLyricClip(track, clip, mode, slot) {
+    const length = clip.end - clip.start;
+    if (mode === "direct") {
+      const created = await track.createMidiClip(clip.start, length);
+      await created.set("name", clip.name);
+      return;
+    }
+    await slot.createClip(length);
+    try {
+      const temp = await slot.get("clip");
+      await temp.set("name", clip.name);
+      const placed = await track.duplicateClipToArrangement(temp, clip.start);
+      if (placed?.raw && placed.raw.name !== clip.name) await placed.set("name", clip.name);
+      const placedLength = Number(placed?.raw?.end_time) - Number(placed?.raw?.start_time);
+      if (Number.isFinite(placedLength) && Math.abs(placedLength - length) > 0.01) {
+        console.warn(`[ableton] Lyrics: clip "${clip.name}" came out ${placedLength} beats long, expected ${length}`);
+      }
+    } finally {
+      await slot.deleteClip().catch((e) => console.error("[ableton] Could not remove the temporary Session clip:", e.message));
+    }
+  }
+
   /* ── Monitor mixer ──────────────────────────────────────────────────────── */
   // In-ear monitor mixing ONLY: the sends from each track into return tracks
   // named with "+RETURN" (e.g. "Drums Return +RETURN"), which feed the in-ear
@@ -1306,6 +1606,10 @@ export class AbletonBridge {
 
   async _loadMixer() {
     const seq = this._connectSeq;
+    // Listeners are collected here and only kept if no reset (reload) happened
+    // meanwhile — otherwise they'd pile up next to the fresh load's.
+    const gen = this._mixerGen;
+    const subs = [];
     const song = this.ableton.song;
     const [returns, tracks] = await Promise.all([song.get("return_tracks"), song.get("tracks")]);
     const monitorReturns = returns
@@ -1341,11 +1645,12 @@ export class AbletonBridge {
             key: isGuide ? "guide" : String(track.raw.id),
             name: isGuide ? "Guide" : name, members: isGuide ? [name] : null, isGuide,
             color: track.raw.color ?? null, isGroup: !isGuide && !!track.raw.is_foldable, inGroup: !isGuide && !!track.raw.is_grouped,
-            sends: {},
+            sends: {}, liveTracks: [],
           };
           strips.push(strip);
           if (isGuide) guide = strip;
         }
+        strip.liveTracks.push(track); // for level meters (a guide strip shows its loudest track)
         for (const r of monitorReturns) {
           const param = sends[r.index];
           if (!param) continue;
@@ -1367,13 +1672,61 @@ export class AbletonBridge {
         send.display = await this._sendDisplay(send.params[0], send.value);
         for (const param of send.params) {
           const unsub = await param.addListener("value", (value) => this._onSendChanged(strip, Number(ri), Number(value)));
-          this._mixerUnsubs.push(unsub);
+          subs.push(unsub);
         }
       })));
     }
-    const controls = await this._loadControls([...tracks, ...returns]);
-    if (seq !== this._connectSeq) throw new Error("Live reconnected while loading the mixer");
+    const controls = await this._loadControls([...tracks, ...returns], subs);
+    if (seq !== this._connectSeq || gen !== this._mixerGen) {
+      subs.forEach((fn) => { try { Promise.resolve(fn?.()).catch(() => {}); } catch {} });
+      throw new Error("The mixer was reloaded while loading; try again");
+    }
+    this._mixerUnsubs.push(...subs);
     return { returns: monitorReturns, strips, min: Number(min), max: Number(max), scale, controls };
+  }
+
+  /* ── Mixer level meters ─────────────────────────────────────────────────── */
+  // Levels are polled, not listened to: Live fires meter listeners on every
+  // display frame for every track, which would flood the same connection that
+  // carries jumps and transport. Instead: only while at least one mixer is
+  // open, one round of reads at a time (a slow round just delays the next
+  // one, requests never pile up), ~10 per second while playing.
+  setMeterWatchers(count) {
+    this._meterWatchers = Math.max(0, Number(count) || 0);
+    if (this._meterWatchers > 0 && !this._meterLoop) {
+      this._meterLoop = this._runMeters()
+        .catch((err) => console.error("[ableton] Meter loop stopped:", err.message))
+        .finally(() => { this._meterLoop = null; });
+    }
+  }
+
+  async _runMeters() {
+    let lastQuiet = false;
+    while (this._meterWatchers > 0) {
+      const started = Date.now();
+      let wait = METER_IDLE_MS;
+      if (this.connected && this._mixer) {
+        try {
+          const mixer = await this._mixer;
+          const quiet = !this.state.isPlaying;
+          // Stopped: one round of zeros-or-whatever, then check rarely.
+          if (!quiet || !lastQuiet) {
+            const levels = {};
+            await Promise.all(mixer.strips.map(async (strip) => {
+              const values = await Promise.all((strip.liveTracks || []).map((t) =>
+                t.get("output_meter_level", false).then(Number).catch(() => 0)));
+              levels[strip.key] = Math.round(Math.max(0, ...values.filter(Number.isFinite)) * 1000) / 1000;
+            }));
+            if (this._meterWatchers > 0) this.onMeters(levels);
+          }
+          lastQuiet = quiet;
+          wait = quiet ? METER_IDLE_MS : METER_INTERVAL_MS;
+        } catch {
+          wait = METER_IDLE_MS; // mixer failed to load or Live dropped: try again later
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.max(20, wait - (Date.now() - started))));
+    }
   }
 
   /**
@@ -1382,7 +1735,7 @@ export class AbletonBridge {
    * "+CONTROL[Gain, Mute]" exposes only those parameters. Only top-level
    * devices on tracks and return tracks; nothing else becomes settable.
    */
-  async _loadControls(tracks) {
+  async _loadControls(tracks, subs = this._mixerUnsubs) {
     const out = [];
     for (const track of tracks) {
       const devices = await Promise.resolve(track.get?.("devices")).catch(() => []);
@@ -1424,7 +1777,7 @@ export class AbletonBridge {
         };
         for (const entry of loaded) {
           const unsub = await entry.param.addListener("value", (v) => this._onParamChanged(entry, Number(v))).catch(() => null);
-          if (unsub) this._mixerUnsubs.push(unsub);
+          if (unsub) subs.push(unsub);
         }
         out.push(control);
       }
@@ -1506,6 +1859,7 @@ export class AbletonBridge {
   }
 
   _resetMixer() {
+    this._mixerGen = (this._mixerGen || 0) + 1;
     const unsubs = this._mixerUnsubs;
     this._mixerUnsubs = [];
     unsubs.forEach((fn) => { try { Promise.resolve(fn?.()).catch(() => {}); } catch {} });
@@ -1531,6 +1885,8 @@ export class AbletonBridge {
     const map      = new Map(this.setlist.map((s) => [s.id, s]));
     const reordered = orderedIds.map((id) => map.get(id));
     this.setlist = reordered;
+    this.state.setlist = this._serializeSetlist();
+    this._updateActivePosition(this._currentBeatTime); // activeSongIndex is a display-order index
     this._broadcastNow();
   }
 }

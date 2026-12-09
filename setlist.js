@@ -82,10 +82,25 @@ export function parseLocatorExtras(raw) {
   return out;
 }
 
-import { randomUUID } from "crypto";
+import { createHash } from "crypto";
+
+// Stable ids: the same marker (kind + name + position) gets the same id on
+// every reload, so anything holding an id — a queued jump, a loop, an open
+// dialog on a phone — still points at the right song/section afterwards.
+// Short hex so they're URL-safe; a counter separates exact duplicates.
+function stableIds() {
+  const seen = new Map();
+  return (kind, name, time) => {
+    const key = `${kind}|${name}|${Number(time).toFixed(3)}`;
+    const n = (seen.get(key) || 0) + 1;
+    seen.set(key, n);
+    return createHash("sha1").update(n > 1 ? `${key}#${n}` : key).digest("hex").slice(0, 16);
+  };
+}
 
 export function parseCuePoints(cuePoints, sectionClips = []) {
   const setlist = [];
+  const makeId = stableIds();
   let currentSong = null;
   let currentSongHasExplicitStart = false;
   let currentSongEndMarker = null;
@@ -108,7 +123,7 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
       const close = body.indexOf("!!");
       const text = (close >= 0 ? body.slice(0, close) : body).replace(NAME_FLAGS, "").trim();
       if (!text) continue;
-      const entry = { id: randomUUID(), text, time, cueObject: cue, loopMode: loopModeOf(name), loopCount: loopCountOf(name) };
+      const entry = { id: makeId("note", text, time), text, time, cueObject: cue, loopMode: loopModeOf(name), loopCount: loopCountOf(name) };
       if (currentSong) currentSong.noteMarkers.push(entry); else pendingNotes.push(entry);
       continue;
     }
@@ -151,7 +166,7 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
         const startsEnd = /\+END\b/i.test(rawSectionName);
         const extras = parseLocatorExtras(rawSectionName.replace(NAME_FLAGS, ""));
         currentSong.sections.push({
-          id: randomUUID(),
+          id: makeId("section", rawSectionName, time),
           name: extras.name,
           loopMode: loopModeOf(rawSectionName),
           loopCount: loopCountOf(rawSectionName),
@@ -180,7 +195,7 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
     const extras = parseLocatorExtras(name.replace(/^\.\s*/, "").replace(NAME_FLAGS, ""));
     const songName = cleanName(extras.name);
     currentSong = {
-      id: randomUUID(),
+      id: makeId("song", songName, time),
       name: songName,
       time,
       // Stable across reloads, including when two songs share a title.
@@ -225,7 +240,7 @@ export function parseCuePoints(cuePoints, sectionClips = []) {
     if (!rawName) continue;
     const extras = parseLocatorExtras(rawName.replace(NAME_FLAGS, ""));
     song.sections.push({
-      id: clip.id || randomUUID(),
+      id: makeId("clip-section", rawName, clip.time),
       name: extras.name,
       loopMode: loopModeOf(rawName),
       loopCount: loopCountOf(rawName),
@@ -311,7 +326,10 @@ export function mergeMetadata(setlist, meta) {
 
   // Apply per-song metadata
   for (const song of setlist) {
-    const saved = meta.songs?.[song.name];
+    // Per occurrence first ("name@position", so two songs with the same title
+    // keep their own notes/colour/skip), then by title (older saves).
+    const own = (k) => (meta.songs && Object.hasOwn(meta.songs, k) ? meta.songs[k] : undefined);
+    const saved = own("@" + song.orderKey) ?? own(song.name);
     if (saved) {
       song.notes = saved.notes ?? "";
       song.color = saved.color ?? "";

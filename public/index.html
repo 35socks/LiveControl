@@ -7,9 +7,6 @@
   <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css" />
   <link rel="stylesheet" href="style.css" />
   <link rel="stylesheet" href="comms.css" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet" />
 </head>
 <body>
 
@@ -135,6 +132,7 @@
       <div class="settings-divider"></div>
       <p class="settings-heading">Theme</p>
       <div class="theme-grid">
+        <button class="theme-option" data-theme="stage" type="button"><span class="theme-swatch theme-swatch--stage"></span> Stage</button>
         <button class="theme-option" data-theme="midnight" type="button"><span class="theme-swatch theme-swatch--midnight"></span> Midnight</button>
         <button class="theme-option" data-theme="crimson" type="button"><span class="theme-swatch theme-swatch--crimson"></span> Crimson Stage</button>
         <button class="theme-option" data-theme="tape" type="button"><span class="theme-swatch theme-swatch--tape"></span> Tape</button>
@@ -164,11 +162,17 @@
     </main>
 
     <main id="performance-view" class="performance-view" aria-live="polite">
-      <div class="performance-eyebrow">NOW PLAYING</div>
       <h1 id="performance-song">Ready</h1>
-      <div id="performance-section" class="performance-section">Waiting for section</div>
+      <!-- Info chips: tempo, signature, time left in the song, section → next section, loop -->
+      <div class="pv-chips">
+        <span class="pv-chip pv-chip--info" id="performance-tempo">120 BPM</span>
+        <span class="pv-chip pv-chip--info" id="pv-sig">4/4</span>
+        <span class="pv-chip pv-chip--info" id="pv-song-left" title="Time left in this song"></span>
+        <span class="pv-chip pv-chip--section" id="performance-section">Waiting for section</span>
+        <span class="pv-chip pv-chip--next hidden" id="pv-next-section"></span>
+        <span class="pv-chip pv-chip--loop hidden" id="performance-loop"></span>
+      </div>
       <div id="performance-desc" class="performance-desc hidden"></div>
-      <div id="performance-loop" class="performance-loop hidden"></div>
       <div id="performance-note" class="performance-note hidden" role="status" aria-live="polite">
         <span class="note-label">Note</span><span class="note-text"></span><span class="note-when"></span>
       </div>
@@ -177,11 +181,11 @@
         <div id="performance-lyric" class="performance-lyric"></div>
         <div id="performance-lyric-next" class="performance-lyric-next"></div>
       </div>
-      <div class="performance-progress"><div id="performance-progress-fill"></div></div>
-      <div class="performance-next-label">UP NEXT</div>
+      <!-- Whole-song progress, split into its sections -->
+      <div class="performance-progress"><div class="pv-segs" id="pv-segs"></div><div id="performance-progress-fill"></div></div>
+      <div class="performance-next-label">Next:</div>
       <div id="performance-next" class="performance-next">Next song</div>
       <div id="performance-remaining" class="performance-remaining"></div>
-      <div id="performance-tempo" class="performance-tempo">120 BPM</div>
     </main>
 
     <div id="jump-queue-bar" class="jump-queue-bar hidden" role="status">

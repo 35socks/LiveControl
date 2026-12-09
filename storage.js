@@ -23,31 +23,36 @@ let cache = null;
 // each write now waits for the previous one to finish before starting.
 let writeQueue = Promise.resolve();
 
-export async function loadMeta() {
-  if (cache) return cache;
-  if (!existsSync(META_FILE)) {
-    cache = { songs: {}, order: [], settings: {} };
-    return cache;
-  }
+// One shared load: concurrent callers get the same object, so an edit made
+// while a reload is reading the file can't land in a copy that's discarded.
+let loadPromise = null;
+
+export function loadMeta() {
+  if (cache) return Promise.resolve(cache);
+  loadPromise ??= readMeta().then((meta) => { cache = meta; loadPromise = null; return meta; });
+  return loadPromise;
+}
+
+// Song names come from Live; a null-prototype map means a song called
+// "__proto__" is just a key.
+const dict = (obj) => Object.assign(Object.create(null), obj && typeof obj === "object" && !Array.isArray(obj) ? obj : {});
+
+async function readMeta() {
+  if (!existsSync(META_FILE)) return { songs: dict(), order: [], settings: {} };
   try {
-    const raw = await readFile(META_FILE, "utf8");
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(await readFile(META_FILE, "utf8"));
     // Older releases could write `songs` as an array. Recover cleanly so
     // metadata edits can be saved again instead of silently disappearing.
-    cache = {
-      songs: parsed?.songs && !Array.isArray(parsed.songs) && typeof parsed.songs === "object"
-        ? parsed.songs
-        : {},
+    return {
+      songs: dict(parsed?.songs),
       order: Array.isArray(parsed?.order) ? parsed.order : [],
       settings: parsed?.settings && typeof parsed.settings === "object" && !Array.isArray(parsed.settings)
         ? parsed.settings
         : {},
     };
-    return cache;
   } catch (e) {
     console.error("[storage] Failed to load meta:", e.message);
-    cache = { songs: {}, order: [], settings: {} };
-    return cache;
+    return { songs: dict(), order: [], settings: {} };
   }
 }
 
@@ -69,31 +74,35 @@ function queueWrite(file, snapshot) {
   return write;
 }
 
-function saveMeta() {
-  return queueWrite(META_FILE, JSON.stringify(cache, null, 2));
+// Writes the object the caller changed (not whatever `cache` points at now).
+function saveMeta(meta) {
+  return queueWrite(META_FILE, JSON.stringify(meta, null, 2));
 }
 
 export async function setSongMeta(songName, updates) {
   const meta = await loadMeta();
   meta.songs[songName] = { ...(meta.songs[songName] || {}), ...updates };
-  await saveMeta();
+  await saveMeta(meta);
   return meta.songs[songName];
 }
 
 export async function saveOrder(orderKeys) {
   const meta = await loadMeta();
   meta.order = orderKeys;
-  await saveMeta();
+  await saveMeta(meta);
 }
 
 export async function setSetting(key, value) {
   const meta = await loadMeta();
   meta.settings[key] = value;
-  await saveMeta();
+  await saveMeta(meta);
   return value;
 }
 
+// Re-read from disk on the next load — after any queued write has landed,
+// so the reload can't read a file that's missing a just-saved edit.
 export async function clearCache() {
+  await writeQueue.catch(() => {});
   cache = null;
 }
 
@@ -104,8 +113,14 @@ export async function clearCache() {
 const CANVAS_LIMITS = { canvases: 100, widgets: 200, name: 80, optionsBytes: 8000 };
 let canvasCache = null;
 
-async function loadCanvasFile() {
-  if (canvasCache) return canvasCache;
+let canvasLoad = null;
+function loadCanvasFile() {
+  if (canvasCache) return Promise.resolve(canvasCache);
+  canvasLoad ??= readCanvasFile().finally(() => { canvasLoad = null; });
+  return canvasLoad;
+}
+
+async function readCanvasFile() {
   try {
     const parsed = JSON.parse(await readFile(CANVAS_FILE, "utf8"));
     const list = Array.isArray(parsed?.canvases) ? parsed.canvases : [];
@@ -138,6 +153,15 @@ const int = (value, min, max, fallback) => {
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
 };
 
+// Canvas ids: short and URL-safe. A longer/odd id is refused (it used to be
+// cut to 64 chars, so later saves never matched and made duplicates).
+function canvasId(raw) {
+  if (raw == null || raw === "") return randomUUID();
+  const id = String(raw);
+  if (!/^[\w-]{1,64}$/.test(id)) throw new Error("Invalid canvas id");
+  return id;
+}
+
 /** Validates/normalises a canvas from a client. Throws on unusable input. */
 export function sanitizeCanvas(input, id) {
   if (!input || typeof input !== "object") throw new Error("Canvas must be an object");
@@ -146,7 +170,7 @@ export function sanitizeCanvas(input, id) {
   const widgets = Array.isArray(input.widgets) ? input.widgets : [];
   if (widgets.length > CANVAS_LIMITS.widgets) throw new Error(`A canvas can hold at most ${CANVAS_LIMITS.widgets} widgets`);
   return {
-    id: String(id || input.id || randomUUID()).slice(0, 64),
+    id: canvasId(id || input.id),
     name: String(input.name ?? "Untitled canvas").trim().slice(0, CANVAS_LIMITS.name) || "Untitled canvas",
     columns,
     rows,

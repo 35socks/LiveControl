@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Lyrics tagger · LiveControl</title>
+  <link rel="stylesheet" href="/vendor/fontawesome/css/all.min.css" />
+  <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/comms.css" />
+  <link rel="stylesheet" href="/lyrics-tag.css" />
+</head>
+<body class="tag-body">
+  <header class="header lc-nav" data-page="lyrics" data-title="Lyrics tagger">
+    <button class="mb-item" id="play-btn" type="button" title="Play / Stop" aria-label="Play / Stop">
+      <i class="fa-solid fa-play mb-icon i-play" aria-hidden="true"></i><i class="fa-solid fa-stop mb-icon i-stop hidden" aria-hidden="true"></i><span class="mb-label">Play</span>
+    </button>
+  </header>
+  <script src="/nav.js"></script>
+
+  <div class="tag-scroll" id="tag-scroll">
+  <main class="tag-wrap">
+    <div class="tag-message hidden" id="message"></div>
+
+    <!-- 1 · Set up -->
+    <section class="tag-panel" id="setup">
+      <h2>1 · Set up</h2>
+      <div class="tag-row">
+        <label class="tag-field">
+          <span>Lyrics track</span>
+          <select id="track-select"></select>
+        </label>
+        <label class="tag-field">
+          <span>Song</span>
+          <select id="song-select"></select>
+        </label>
+      </div>
+      <label class="tag-field">
+        <span>Lyrics: one line per row, in order</span>
+        <textarea id="lyrics-input" rows="10" placeholder="Paste your lyrics here, one line per row…&#10;&#10;First line of the song&#10;Second line&#10;…"></textarea>
+      </label>
+      <div class="tag-actions">
+        <button class="tag-btn" id="load-existing" type="button" hidden><i class="fa-solid fa-file-import"></i> <span>Use lines already in Ableton</span></button>
+        <span class="tag-spacer"></span>
+        <button class="tag-btn primary" id="start-btn" type="button" disabled>Start tagging <i class="fa-solid fa-arrow-right"></i></button>
+      </div>
+    </section>
+
+    <!-- 2 · Tag -->
+    <section class="hidden" id="tagger">
+      <div class="tag-panel">
+        <h2>2 · Tag <span class="tag-h2-song" id="tag-song-name"></span></h2>
+        <div class="tag-transport">
+          <button class="tag-btn" id="to-start-btn" type="button"><i class="fa-solid fa-backward-step"></i> Song start</button>
+          <div class="tag-pos">
+            <span class="tag-pos-label">Position</span>
+            <span class="tag-pos-value" id="pos">–</span>
+          </div>
+          <div class="tag-pos-warn hidden" id="pos-warn"><i class="fa-solid fa-triangle-exclamation"></i> The playhead is outside this song</div>
+        </div>
+      </div>
+
+      <div class="tag-panel tag-prompter">
+        <div class="tag-rec" id="rec"><span class="tag-rec-dot"></span>REC</div>
+        <div class="tag-counter" id="counter">0 / 0</div>
+        <div class="tag-prompt-prev" id="prompt-prev"></div>
+        <div class="tag-prompt-current" id="prompt-current"></div>
+        <div class="tag-prompt-next" id="prompt-next"></div>
+        <button class="tag-hold" id="hold-btn" type="button">Hold for the line</button>
+        <div class="tag-hint">Hold <kbd>Space</kbd> (or the button) while a line is sung and let go when it ends · click a line below to redo it</div>
+      </div>
+
+      <div class="tag-panel">
+        <h2>3 · Lines</h2>
+        <div class="tag-progress" id="progress"></div>
+        <div class="tag-lines" id="line-list"></div>
+        <div class="tag-actions">
+          <button class="tag-btn" id="undo-btn" type="button"><i class="fa-solid fa-rotate-left"></i> Undo last</button>
+          <button class="tag-btn ghost" id="reset-btn" type="button">Reset all timings</button>
+          <span class="tag-spacer"></span>
+          <button class="tag-btn ghost" id="edit-btn" type="button"><i class="fa-solid fa-pen"></i> Edit lyrics</button>
+        </div>
+      </div>
+
+      <div class="tag-panel" id="write-panel">
+        <h2>4 · Write to Ableton</h2>
+        <div class="tag-offset">
+          <span>Shift all lines</span>
+          <button class="tag-btn small" data-shift="-50" type="button">−50 ms</button>
+          <button class="tag-btn small" data-shift="-10" type="button">−10</button>
+          <span class="tag-offset-value" id="offset-value">0 ms</span>
+          <button class="tag-btn small" data-shift="10" type="button">+10</button>
+          <button class="tag-btn small" data-shift="50" type="button">+50 ms</button>
+          <button class="tag-btn small ghost" id="offset-reset" type="button" hidden>Reset</button>
+        </div>
+        <p class="tag-note">Use this if your taps came in late or early. Replaying the song after tagging highlights each line as it plays, so you can check it.</p>
+        <div class="tag-actions">
+          <button class="tag-btn primary" id="write-btn" type="button" disabled><i class="fa-solid fa-file-export"></i> Write to Ableton</button>
+          <button class="tag-btn" id="restore-btn" type="button" hidden><i class="fa-solid fa-clock-rotate-left"></i> <span>Restore previous lines</span></button>
+        </div>
+        <p class="tag-note tag-why hidden" id="write-why"></p>
+        <div class="tag-status hidden" id="write-status"></div>
+      </div>
+    </section>
+  </main>
+  </div>
+
+  <!-- On-page confirmation (instead of browser pop-ups) -->
+  <div class="tag-ask hidden" id="ask" role="dialog" aria-modal="true" aria-labelledby="ask-text">
+    <div class="tag-ask-box">
+      <p class="tag-ask-text" id="ask-text"></p>
+      <div class="tag-ask-actions">
+        <button class="tag-btn ghost" id="ask-cancel" type="button">Cancel</button>
+        <button class="tag-btn primary" id="ask-ok" type="button">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/comms.js"></script>
+  <script src="/lyrics-tag.js"></script>
+</body>
+</html>

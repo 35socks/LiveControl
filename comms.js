@@ -41,7 +41,8 @@ export class Comms {
   }
 
   snapshot() {
-    return { messages: this.messages, roster: this.roster() };
+    // serverTime lets each device correct for its own clock being off.
+    return { messages: this.messages, roster: this.roster(), serverTime: Date.now() };
   }
 
   hello(ws, payload) {
